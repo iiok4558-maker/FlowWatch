@@ -1,0 +1,63 @@
+name: VPN Compatibility
+description: Report vpn compatibility with redacted data only
+body:
+- type: markdown
+  attributes:
+    value: Do not submit passwords, full configurations, subscription links, private
+      keys, public IPs, complete home network logs or unredacted screenshots. Report
+      security concerns privately. 请勿提交密码、完整配置、订阅链接、私钥、真实公网 IP、完整家庭日志或未脱敏截图。
+- type: input
+  attributes:
+    label: macOS version
+  validations:
+    required: true
+- type: input
+  attributes:
+    label: FlowWatch version
+  validations:
+    required: true
+- type: input
+  attributes:
+    label: Provider type
+  validations:
+    required: false
+- type: input
+  attributes:
+    label: System VPN or external TUN
+  validations:
+    required: false
+- type: input
+  attributes:
+    label: Protocol
+  validations:
+    required: false
+- type: input
+  attributes:
+    label: TCP
+  validations:
+    required: false
+- type: input
+  attributes:
+    label: UDP
+  validations:
+    required: false
+- type: input
+  attributes:
+    label: IPv6
+  validations:
+    required: false
+- type: input
+  attributes:
+    label: Discovery
+  validations:
+    required: false
+- type: input
+  attributes:
+    label: Observed exit type only
+  validations:
+    required: false
+- type: input
+  attributes:
+    label: Outcome
+  validations:
+    required: false

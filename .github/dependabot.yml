@@ -1,0 +1,14 @@
+updates:
+- directory: /
+  package-ecosystem: github-actions
+  schedule:
+    interval: weekly
+- directory: /gateway
+  package-ecosystem: gomod
+  schedule:
+    interval: weekly
+- directory: /gateway/web
+  package-ecosystem: npm
+  schedule:
+    interval: weekly
+version: 2

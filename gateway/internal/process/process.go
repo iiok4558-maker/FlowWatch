@@ -1,0 +1,101 @@
+package process
+
+import (
+	"errors"
+	"fmt"
+	"os"
+	"os/exec"
+	"syscall"
+	"time"
+)
+
+func StartDetached(name string, args ...string) (int, error) {
+	cmd := exec.Command(name, args...)
+	return startDetached(cmd)
+}
+
+func StartDetachedWithLog(logPath string, name string, args ...string) (int, error) {
+	logFile, err := os.OpenFile(logPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
+	if err != nil {
+		return 0, err
+	}
+	defer logFile.Close()
+
+	cmd := exec.Command(name, args...)
+	cmd.Stdout = logFile
+	cmd.Stderr = logFile
+	return startDetached(cmd)
+}
+
+func startDetached(cmd *exec.Cmd) (int, error) {
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	if err := cmd.Start(); err != nil {
+		return 0, err
+	}
+	pid := cmd.Process.Pid
+	if err := cmd.Process.Release(); err != nil {
+		return 0, err
+	}
+	return pid, nil
+}
+
+func IsAlive(pid int) bool {
+	if pid <= 0 {
+		return false
+	}
+	proc, err := os.FindProcess(pid)
+	if err != nil {
+		return false
+	}
+	return signalErrMeansAlive(proc.Signal(syscall.Signal(0)))
+}
+
+func signalErrMeansAlive(err error) bool {
+	if err == nil {
+		return true
+	}
+	return errors.Is(err, syscall.EPERM) || errors.Is(err, os.ErrPermission)
+}
+
+func StopPID(pid int, timeout time.Duration) error {
+	if pid <= 0 || !IsAlive(pid) {
+		return nil
+	}
+	proc, err := os.FindProcess(pid)
+	if err != nil {
+		return nil
+	}
+	if err := proc.Signal(syscall.SIGTERM); err != nil && !errors.Is(err, os.ErrProcessDone) {
+		return err
+	}
+
+	deadline := time.Now().Add(timeout)
+	for time.Now().Before(deadline) {
+		if !IsAlive(pid) {
+			return nil
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+
+	if err := proc.Signal(syscall.SIGKILL); err != nil && !errors.Is(err, os.ErrProcessDone) {
+		return fmt.Errorf("force stop pid %d: %w", pid, err)
+	}
+	return nil
+}
+
+func RequireAlive(pid int, startupWindow time.Duration) error {
+	if pid <= 0 {
+		return nil
+	}
+	deadline := time.Now().Add(startupWindow)
+	for time.Now().Before(deadline) {
+		if !IsAlive(pid) {
+			return fmt.Errorf("pid %d exited during startup", pid)
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	if !IsAlive(pid) {
+		return fmt.Errorf("pid %d exited during startup", pid)
+	}
+	return nil
+}

@@ -1,0 +1,68 @@
+name: IPv6 Test Feedback
+description: Report ipv6 test feedback with redacted data only
+body:
+- type: markdown
+  attributes:
+    value: Do not submit passwords, full configurations, subscription links, private
+      keys, public IPs, complete home network logs or unredacted screenshots. Report
+      security concerns privately. 请勿提交密码、完整配置、订阅链接、私钥、真实公网 IP、完整家庭日志或未脱敏截图。
+- type: input
+  attributes:
+    label: macOS version
+  validations:
+    required: true
+- type: input
+  attributes:
+    label: FlowWatch version
+  validations:
+    required: true
+- type: input
+  attributes:
+    label: Mac chip
+  validations:
+    required: false
+- type: input
+  attributes:
+    label: Router brand and model
+  validations:
+    required: false
+- type: input
+  attributes:
+    label: VPN protocol
+  validations:
+    required: false
+- type: input
+  attributes:
+    label: Native IPv6 support
+  validations:
+    required: false
+- type: input
+  attributes:
+    label: IPv6 mode
+  validations:
+    required: false
+- type: input
+  attributes:
+    label: Access results
+  validations:
+    required: false
+- type: input
+  attributes:
+    label: Bypass observed
+  validations:
+    required: false
+- type: input
+  attributes:
+    label: DNS problems
+  validations:
+    required: false
+- type: input
+  attributes:
+    label: IPv4 impact
+  validations:
+    required: false
+- type: textarea
+  attributes:
+    label: Redacted errors
+  validations:
+    required: false

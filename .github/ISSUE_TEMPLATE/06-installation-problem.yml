@@ -1,0 +1,38 @@
+name: Installation Problem
+description: Report installation problem with redacted data only
+body:
+- type: markdown
+  attributes:
+    value: Do not submit passwords, full configurations, subscription links, private
+      keys, public IPs, complete home network logs or unredacted screenshots. Report
+      security concerns privately. 请勿提交密码、完整配置、订阅链接、私钥、真实公网 IP、完整家庭日志或未脱敏截图。
+- type: input
+  attributes:
+    label: macOS version
+  validations:
+    required: true
+- type: input
+  attributes:
+    label: FlowWatch version
+  validations:
+    required: true
+- type: input
+  attributes:
+    label: Installer version
+  validations:
+    required: false
+- type: input
+  attributes:
+    label: Installation stage
+  validations:
+    required: false
+- type: input
+  attributes:
+    label: Signature result
+  validations:
+    required: false
+- type: input
+  attributes:
+    label: Redacted error
+  validations:
+    required: false

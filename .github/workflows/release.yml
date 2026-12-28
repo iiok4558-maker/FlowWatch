@@ -1,0 +1,36 @@
+name: release
+on: [workflow_dispatch]
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: macos-15
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v7
+        with:
+          go-version: '1.25.14'
+          cache-dependency-path: gateway/go.sum
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '24'
+          package-manager-cache: false
+      - run: npm install --global pnpm@10.32.1
+      - run: ./scripts/assets.sh
+      - run: ./scripts/check.sh
+      - run: test "$GITHUB_REF" = "refs/tags/v$(cat gateway/VERSION)"
+      - run: ./scripts/package.sh
+      - run: |
+          cp THIRD_PARTY_NOTICES.md third_party/SBOM.json RELEASE_NOTES.md releases/
+          cd releases
+          shasum -a 256 *.pkg *.md *.json > SHA256SUMS.txt
+          shasum -a 256 -c SHA256SUMS.txt
+      - uses: actions/upload-artifact@v7
+        if: github.event.repository.private == true
+        with:
+          name: local-review-only
+          path: releases/
+          retention-days: 3

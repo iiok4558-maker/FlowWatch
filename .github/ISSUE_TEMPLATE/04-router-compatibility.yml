@@ -1,0 +1,58 @@
+name: Router Compatibility
+description: Report router compatibility with redacted data only
+body:
+- type: markdown
+  attributes:
+    value: Do not submit passwords, full configurations, subscription links, private
+      keys, public IPs, complete home network logs or unredacted screenshots. Report
+      security concerns privately. 请勿提交密码、完整配置、订阅链接、私钥、真实公网 IP、完整家庭日志或未脱敏截图。
+- type: input
+  attributes:
+    label: macOS version
+  validations:
+    required: true
+- type: input
+  attributes:
+    label: FlowWatch version
+  validations:
+    required: true
+- type: input
+  attributes:
+    label: Brand
+  validations:
+    required: false
+- type: input
+  attributes:
+    label: Model
+  validations:
+    required: false
+- type: input
+  attributes:
+    label: Firmware
+  validations:
+    required: false
+- type: input
+  attributes:
+    label: DHCP gateway
+  validations:
+    required: false
+- type: input
+  attributes:
+    label: DNS control
+  validations:
+    required: false
+- type: input
+  attributes:
+    label: IPv6 RA control
+  validations:
+    required: false
+- type: input
+  attributes:
+    label: Automatic deployment
+  validations:
+    required: false
+- type: input
+  attributes:
+    label: Restore
+  validations:
+    required: false

@@ -1,0 +1,541 @@
+package config
+
+import (
+	"fmt"
+	"net"
+	"net/netip"
+	"os"
+	"strconv"
+	"strings"
+	"time"
+
+	"open-mihomo-gateway/internal/device"
+)
+
+func Validate(cfg Config) error {
+	return validate(cfg, true)
+}
+
+// ValidateRuntime omits the mutable desired device-policy document. It is for
+// operations that consume the persisted applied snapshot rather than deploying
+// a new policy.
+func ValidateRuntime(cfg Config) error {
+	return validate(cfg, false)
+}
+
+func validate(cfg Config, checkDevicePolicy bool) error {
+	switch cfg.Gateway.Mode {
+	case GatewayModeIsolatedLAN, GatewayModeSameLAN, GatewayModeSameWiFiDHCP, GatewayModeSameLANSelectiveL2:
+	default:
+		return fmt.Errorf("gateway.mode must be isolated_lan, same_lan, same_wifi_dhcp, or same_lan_selective_l2")
+	}
+	if strings.TrimSpace(cfg.Gateway.Interface) == "" {
+		return fmt.Errorf("gateway.interface is required")
+	}
+	if strings.TrimSpace(cfg.Gateway.UpstreamInterface) == "" {
+		return fmt.Errorf("gateway.upstream_interface is required")
+	}
+	if net.ParseIP(cfg.Gateway.LANIP).To4() == nil {
+		return fmt.Errorf("gateway.lan_ip must be a valid IPv4 address")
+	}
+	if cfg.DHCP.Enabled {
+		if strings.TrimSpace(cfg.DHCP.Binary) == "" {
+			return fmt.Errorf("dhcp.binary is required")
+		}
+		if net.ParseIP(cfg.DHCP.RangeStart).To4() == nil {
+			return fmt.Errorf("dhcp.range_start must be a valid IPv4 address")
+		}
+		if net.ParseIP(cfg.DHCP.RangeEnd).To4() == nil {
+			return fmt.Errorf("dhcp.range_end must be a valid IPv4 address")
+		}
+		if strings.TrimSpace(cfg.DHCP.LeaseTime) == "" {
+			return fmt.Errorf("dhcp.lease_time is required")
+		}
+	}
+	if checkDevicePolicy {
+		if err := validateDevicePolicy(cfg); err != nil {
+			return err
+		}
+	}
+	if cfg.DNS.IsEnabled() {
+		if net.ParseIP(cfg.DNS.Listen).To4() == nil {
+			return fmt.Errorf("dns.listen must be a valid IPv4 address")
+		}
+		if !validPort(cfg.DNS.Port) {
+			return fmt.Errorf("dns.port must be between 1 and 65535")
+		}
+		if err := validateDNSUpstream(cfg.DNS.Upstream); err != nil {
+			return err
+		}
+	} else if cfg.DHCP.Enabled || cfg.Gateway.SameLAN() {
+		return fmt.Errorf("dns.enabled: false is only supported in gateway.mode: \"same_lan_selective_l2\"")
+	}
+	if strings.TrimSpace(cfg.Mihomo.Binary) == "" {
+		return fmt.Errorf("mihomo.binary is required")
+	}
+	if strings.TrimSpace(cfg.Mihomo.Config) == "" {
+		return fmt.Errorf("mihomo.config is required")
+	}
+	if !validPort(cfg.Mihomo.MixedPort) {
+		return fmt.Errorf("mihomo.mixed_port must be between 1 and 65535")
+	}
+	if !validOptionalPort(cfg.Mihomo.RedirPort) {
+		return fmt.Errorf("mihomo.redir_port must be between 0 and 65535")
+	}
+	if cfg.Mihomo.RedirPort != 0 {
+		return fmt.Errorf("mihomo.redir_port is not supported on macOS; use transparent.mode: \"tun\"")
+	}
+	if strings.TrimSpace(cfg.Mihomo.APIAddr) == "" {
+		return fmt.Errorf("mihomo.api_addr is required")
+	}
+	if err := validateMihomoProfile(cfg); err != nil {
+		return err
+	}
+	if strings.TrimSpace(cfg.PF.AnchorName) == "" {
+		return fmt.Errorf("pf.anchor_name is required")
+	}
+	if !validOptionalPort(cfg.PF.RedirectTCPTo) {
+		return fmt.Errorf("pf.redirect_tcp_to must be between 0 and 65535")
+	}
+	if cfg.PF.RedirectTCPTo != 0 {
+		return fmt.Errorf("pf.redirect_tcp_to is not supported on macOS; use transparent.mode: \"tun\"")
+	}
+	if err := validateTransparent(cfg.Transparent); err != nil {
+		return err
+	}
+	if cfg.LocalSystemProxy.Enabled && !cfg.Transparent.TUNEnabled() {
+		return fmt.Errorf("local_system_proxy.enabled requires transparent.mode: \"tun\"")
+	}
+	if cfg.Gateway.UsesSingleLANInterface() {
+		if cfg.Transparent.Mode != TransparentModeTUN {
+			return fmt.Errorf("gateway.mode %s requires transparent.mode: \"tun\"", cfg.Gateway.Mode)
+		}
+	}
+	if cfg.L2Takeover.Enabled && !cfg.Gateway.SelectiveL2() {
+		return fmt.Errorf("l2_takeover.enabled is only valid with gateway.mode: \"same_lan_selective_l2\"")
+	}
+	switch cfg.Gateway.Mode {
+	case GatewayModeSameLAN:
+		if cfg.DHCP.Enabled {
+			return fmt.Errorf("gateway.mode same_lan requires dhcp.enabled: false")
+		}
+	case GatewayModeSameWiFiDHCP:
+		if !cfg.DHCP.Enabled {
+			return fmt.Errorf("gateway.mode same_wifi_dhcp requires dhcp.enabled: true")
+		}
+		if err := validateDHCPRangeInLAN(cfg); err != nil {
+			return err
+		}
+	case GatewayModeSameLANSelectiveL2:
+		if cfg.DHCP.Enabled {
+			return fmt.Errorf("gateway.mode same_lan_selective_l2 requires dhcp.enabled: false")
+		}
+		if strings.TrimSpace(cfg.Gateway.Interface) != strings.TrimSpace(cfg.Gateway.UpstreamInterface) {
+			return fmt.Errorf("gateway.mode same_lan_selective_l2 requires gateway.interface and gateway.upstream_interface to match")
+		}
+		if err := validateL2TakeoverConfig(cfg.L2Takeover); err != nil {
+			return err
+		}
+	}
+	if err := validateUpstreamProxy(cfg.UpstreamProxy); err != nil {
+		return err
+	}
+	if cfg.UpstreamProxy.Source == UpstreamProxySourceVeee {
+		if cfg.Mihomo.ProfileMode != MihomoProfileModeManaged {
+			return fmt.Errorf("veee upstream requires mihomo.profile_mode: \"managed\"")
+		}
+		if cfg.Transparent.Mode != TransparentModeTUN {
+			return fmt.Errorf("veee upstream requires transparent.mode: \"tun\"")
+		}
+		if cfg.LocalSystemProxy.Enabled {
+			return fmt.Errorf("veee upstream forbids local_system_proxy.enabled")
+		}
+		// Retain the original automatic all-traffic takeover boundary.
+		if cfg.Transparent.TUNAutoRoute && cfg.UpstreamProxy.Mode == UpstreamProxyModeAll && (strings.TrimSpace(cfg.DevicePolicy.File) != "" || len(cfg.DevicePolicy.ProtectedIPv4) != 0) {
+			return fmt.Errorf("veee automatic all-traffic routing forbids device policy overlays")
+		}
+	}
+	if strings.TrimSpace(cfg.Runtime.Dir) == "" {
+		return fmt.Errorf("runtime.dir is required")
+	}
+	if err := validateIPv6Config(cfg.IPv6); err != nil {
+		return err
+	}
+	return nil
+}
+
+func validateIPv6Config(cfg IPv6Config) error {
+	cfg.ApplyDefaults()
+	switch cfg.Mode {
+	case IPv6ModeDisabled, IPv6ModeObserve, IPv6ModeAuto, IPv6ModeIPv4Compat, IPv6ModeDualStack:
+	default:
+		return fmt.Errorf("ipv6.mode must be disabled, observe, or dual_stack")
+	}
+	switch cfg.RAManagement {
+	case IPv6RAManagedByRouter, IPv6RAManagedByFlowWatch, IPv6RAManagedDisabled:
+	default:
+		return fmt.Errorf("ipv6.ra_management must be router_managed, flowwatch_rtadvd, or disabled")
+	}
+	switch cfg.ProviderCapability {
+	case IPv6ProviderUnknown, IPv6ProviderVerified, IPv6ProviderUnsupported:
+	default:
+		return fmt.Errorf("ipv6.provider_capability must be unknown, verified, or unsupported")
+	}
+	tunPrefix, err := netip.ParsePrefix(strings.TrimSpace(cfg.TUNAddress))
+	if err != nil || !tunPrefix.Addr().Is6() || tunPrefix.Addr().Is4In6() || tunPrefix.Bits() < 64 || tunPrefix.Bits() > 127 {
+		return fmt.Errorf("ipv6.tun_address must be a valid IPv6 CIDR prefix (/64 to /127)")
+	}
+	fakePrefix, err := netip.ParsePrefix(strings.TrimSpace(cfg.FakeIPRange))
+	if err != nil || !fakePrefix.Addr().Is6() || fakePrefix.Addr().Is4In6() || fakePrefix.Bits() < 32 || fakePrefix.Bits() > 112 {
+		return fmt.Errorf("ipv6.fake_ip_range must be a valid IPv6 CIDR prefix (/32 to /112)")
+	}
+	if tunPrefix.Overlaps(fakePrefix) {
+		return fmt.Errorf("ipv6.fake_ip_range %s must not overlap ipv6.tun_address %s", fakePrefix, tunPrefix)
+	}
+	if cfg.Enabled && cfg.Mode == IPv6ModeDisabled {
+		return fmt.Errorf("ipv6.enabled: true requires ipv6.mode to be observe or dual_stack")
+	}
+	if !cfg.Enabled && cfg.Mode == IPv6ModeDualStack {
+		return fmt.Errorf("ipv6.mode: dual_stack requires ipv6.enabled: true")
+	}
+	if cfg.Enabled && cfg.Mode == IPv6ModeDualStack && !cfg.IsFailClosed() && cfg.ProviderCapability != IPv6ProviderVerified {
+		return fmt.Errorf("ipv6.fail_closed cannot be disabled without verified IPv6 provider capability")
+	}
+	return nil
+}
+
+func validateDNSUpstream(value string) error {
+	value = strings.TrimSpace(value)
+	if value == "" {
+		// Older installed configs used an empty value. dnsmasq rendering maps it
+		// to MihomoDNSUpstream so upgrades do not silently keep system-resolver
+		// behavior.
+		return nil
+	}
+	host, portText, hasPort := strings.Cut(value, "#")
+	if net.ParseIP(host).To4() == nil {
+		return fmt.Errorf("dns.upstream must be an IPv4 address or IPv4#port")
+	}
+	if !hasPort {
+		return nil
+	}
+	if strings.Contains(portText, "#") {
+		return fmt.Errorf("dns.upstream must be an IPv4 address or IPv4#port")
+	}
+	port, err := strconv.Atoi(portText)
+	if err != nil || !validPort(port) {
+		return fmt.Errorf("dns.upstream port must be between 1 and 65535")
+	}
+	return nil
+}
+
+func validateDevicePolicy(cfg Config) error {
+	if strings.TrimSpace(cfg.DevicePolicy.File) == "" {
+		if len(cfg.DevicePolicy.ProtectedIPv4) > 0 {
+			return fmt.Errorf("device_policy.protected_ipv4 requires device_policy.file")
+		}
+		return nil
+	}
+	bundle := cfg.DevicePolicy.Bundle
+	if bundle == nil {
+		var err error
+		bundle, err = loadDevicePolicyBundle(cfg.DevicePolicy.File, cfg.Gateway.Mode == GatewayModeSameLAN)
+		if err != nil {
+			return fmt.Errorf("device_policy.file: %w", err)
+		}
+	}
+	if err := device.ValidatePolicySetForLANWithProtectedForIPOnlyMode(bundle.Policy, cfg.Gateway.LANIP, cfg.DevicePolicy.ProtectedIPv4, cfg.Gateway.Mode == GatewayModeSameLAN); err != nil {
+		return fmt.Errorf("device_policy.file: %w", err)
+	}
+	return nil
+}
+
+// PrepareDevicePolicy loads and compiles the policy exactly once for a config
+// instance. Gateway startup, DHCP rendering and mihomo rendering all consume
+// the resulting immutable bundle.
+func PrepareDevicePolicy(cfg *Config) error {
+	if strings.TrimSpace(cfg.DevicePolicy.File) == "" {
+		return nil
+	}
+	ipOnlyDevicesActive := cfg.Gateway.Mode == GatewayModeSameLAN
+	if cfg.DevicePolicy.Bundle != nil && cfg.DevicePolicy.Bundle.IPOnlyDevicesActive == ipOnlyDevicesActive {
+		return nil
+	}
+	if cfg.DevicePolicy.Bundle != nil {
+		bundle, err := device.CompilePolicyBundleForIPOnlyMode(cfg.DevicePolicy.Bundle.Policy, ipOnlyDevicesActive)
+		if err != nil {
+			return fmt.Errorf("device_policy.file: %w", err)
+		}
+		cfg.DevicePolicy.Bundle = &bundle
+		return nil
+	}
+	bundle, err := loadDevicePolicyBundle(cfg.DevicePolicy.File, ipOnlyDevicesActive)
+	if err != nil {
+		return fmt.Errorf("device_policy.file: %w", err)
+	}
+	cfg.DevicePolicy.Bundle = bundle
+	return nil
+}
+
+func loadDevicePolicyBundle(path string, ipOnlyDevicesActive bool) (*device.PolicyBundle, error) {
+	info, err := os.Stat(path)
+	if err != nil {
+		return nil, err
+	}
+	if info.IsDir() {
+		return nil, fmt.Errorf("must not be a directory")
+	}
+	bundle, err := device.LoadPolicyBundleForIPOnlyMode(path, ipOnlyDevicesActive)
+	if err != nil {
+		return nil, err
+	}
+	return &bundle, nil
+}
+
+func validateDHCPRangeInLAN(cfg Config) error {
+	lanIP := cfg.LANIP().To4()
+	start := net.ParseIP(cfg.DHCP.RangeStart).To4()
+	end := net.ParseIP(cfg.DHCP.RangeEnd).To4()
+	if lanIP == nil || start == nil || end == nil {
+		return fmt.Errorf("same_wifi_dhcp requires IPv4 LAN and DHCP range addresses")
+	}
+	if lanIP[0] != start[0] || lanIP[1] != start[1] || lanIP[2] != start[2] ||
+		lanIP[0] != end[0] || lanIP[1] != end[1] || lanIP[2] != end[2] {
+		return fmt.Errorf("gateway.mode same_wifi_dhcp requires the DHCP range to remain in %d.%d.%d.0/24", lanIP[0], lanIP[1], lanIP[2])
+	}
+	if start[3] > end[3] {
+		return fmt.Errorf("dhcp.range_start must not be after dhcp.range_end")
+	}
+	if start[3] == 0 || end[3] == 255 {
+		return fmt.Errorf("same_wifi_dhcp DHCP range must not include the network or broadcast address")
+	}
+	if lanIP[3] >= start[3] && lanIP[3] <= end[3] {
+		return fmt.Errorf("gateway.lan_ip must not be inside the DHCP range")
+	}
+	return nil
+}
+
+func validateMihomoProfile(cfg Config) error {
+	switch cfg.Mihomo.ProfileMode {
+	case MihomoProfileModeManaged:
+		if strings.TrimSpace(cfg.Mihomo.Profile) != "" {
+			return fmt.Errorf("mihomo.profile requires mihomo.profile_mode: \"imported\"")
+		}
+	case MihomoProfileModeImported:
+		if strings.TrimSpace(cfg.Mihomo.Profile) == "" {
+			return fmt.Errorf("mihomo.profile is required when mihomo.profile_mode is imported")
+		}
+		if cfg.UpstreamProxy.Enabled {
+			return fmt.Errorf("upstream_proxy.enabled cannot be true when mihomo.profile_mode is imported")
+		}
+	default:
+		return fmt.Errorf("mihomo.profile_mode must be managed or imported")
+	}
+	return nil
+}
+
+func validateTransparent(cfg TransparentConfig) error {
+	switch cfg.Mode {
+	case TransparentModeOff:
+		return nil
+	case TransparentModeTUN:
+		if cfg.TUNAutoRoute || cfg.TUNDevice != "" {
+			suffix, ok := strings.CutPrefix(cfg.TUNDevice, "utun")
+			if _, err := strconv.ParseUint(suffix, 10, 32); !ok || err != nil {
+				return fmt.Errorf("transparent.tun_device must be utun followed by an interface number on macOS")
+			}
+		}
+		switch cfg.TUNStack {
+		case "system", "gvisor", "mixed":
+			return nil
+		default:
+			return fmt.Errorf("transparent.tun_stack must be system, gvisor, or mixed")
+		}
+	default:
+		return fmt.Errorf("transparent.mode must be off or tun")
+	}
+}
+
+func validateUpstreamProxy(cfg UpstreamProxyConfig) error {
+	if _, err := cfg.TailscaleHosts(); err != nil {
+		return err
+	}
+	switch cfg.Source {
+	case UpstreamProxySourceStatic:
+		if cfg.Mode != UpstreamProxyModeDomain {
+			return fmt.Errorf("static upstream_proxy.source requires mode: \"domain\"")
+		}
+	case UpstreamProxySourceVeee, UpstreamProxySourceProvider:
+		if !cfg.Enabled {
+			return fmt.Errorf("%s upstream_proxy.source requires enabled: true", cfg.Source)
+		}
+		if cfg.Mode != UpstreamProxyModeAll && cfg.Mode != UpstreamProxyModeCNSplit {
+			return fmt.Errorf("%s upstream_proxy.source requires mode: \"all\" or \"cn_split\"", cfg.Source)
+		}
+	default:
+		return fmt.Errorf("upstream_proxy.source must be static, veee or provider")
+	}
+	if !cfg.Enabled {
+		return nil
+	}
+	if cfg.Source == UpstreamProxySourceProvider && cfg.RuntimeEndpoint != nil && cfg.RuntimeEndpoint.FailClosed {
+		return nil
+	}
+	if strings.TrimSpace(cfg.Name) == "" {
+		return fmt.Errorf("upstream_proxy.name is required when upstream_proxy.enabled is true")
+	}
+	if strings.TrimSpace(cfg.Name) == "open-surge-egress" || strings.HasPrefix(strings.TrimSpace(cfg.Name), "open-surge/mac-") || strings.HasPrefix(cfg.Name, "device/") {
+		return fmt.Errorf("upstream_proxy.name must differ from reserved OpenSurge proxy groups")
+	}
+	if !validRuleToken(cfg.Name) {
+		return fmt.Errorf("upstream_proxy.name must not contain whitespace, commas, or control characters")
+	}
+	if cfg.Source == UpstreamProxySourceVeee {
+		if cfg.Type != "socks5" {
+			return fmt.Errorf("veee upstream requires type socks5")
+		}
+		if cfg.Server != "" || cfg.Port != 0 || cfg.Username != "" || cfg.Password != "" || cfg.MatchDomain != "" {
+			return fmt.Errorf("veee upstream endpoint and credentials must be runtime-only")
+		}
+		return nil
+	}
+	hasNativeOutbound := cfg.Source == UpstreamProxySourceProvider && cfg.RuntimeEndpoint != nil && strings.TrimSpace(cfg.RuntimeEndpoint.OutboundYAML) != ""
+	switch cfg.Type {
+	case "http", "socks5":
+	case "wireguard", "vless", "hysteria2":
+		if !hasNativeOutbound {
+			return fmt.Errorf("upstream_proxy.type %q requires validated runtime outbound YAML", cfg.Type)
+		}
+	default:
+		return fmt.Errorf("upstream_proxy.type must be http or socks5")
+	}
+	if hasControlChar(cfg.Username) || hasControlChar(cfg.Password) {
+		return fmt.Errorf("upstream_proxy credentials must not contain control characters")
+	}
+	if cfg.Source == UpstreamProxySourceProvider {
+		if cfg.RuntimeEndpoint != nil {
+			if err := validateProviderEndpoint(cfg.RuntimeEndpoint.Server, cfg.RuntimeEndpoint.Port); err != nil {
+				return err
+			}
+		}
+		// Default() supplies a loopback host with no port. Treat that pair
+		// like an omitted endpoint until discovery has completed.
+		if (cfg.Server == "" || cfg.Server == "127.0.0.1") && cfg.Port == 0 {
+			return nil
+		}
+		return validateProviderEndpoint(cfg.Server, cfg.Port)
+	}
+	if strings.TrimSpace(cfg.Server) == "" {
+		return fmt.Errorf("upstream_proxy.server is required when upstream_proxy.enabled is true")
+	}
+	if hasControlChar(cfg.Server) {
+		return fmt.Errorf("upstream_proxy.server must not contain control characters")
+	}
+	if !validPort(cfg.Port) {
+		return fmt.Errorf("upstream_proxy.port must be between 1 and 65535")
+	}
+	if !validDomainRule(cfg.MatchDomain) {
+		return fmt.Errorf("upstream_proxy.match_domain must be a domain without scheme, path, whitespace, or comma")
+	}
+	return nil
+}
+
+func validateProviderEndpoint(server string, port int) error {
+	if (!validDomainRule(server) && net.ParseIP(server) == nil) || strings.ContainsAny(server, "\\?#@") || !validPort(port) {
+		return fmt.Errorf("provider requires a valid server and port")
+	}
+	return nil
+}
+
+// ValidateProviderReady also checks endpoints discovered after initial validation.
+func (c UpstreamProxyConfig) ValidateProviderReady() error {
+	if c.Source == UpstreamProxySourceProvider && c.RuntimeEndpoint != nil && c.RuntimeEndpoint.FailClosed {
+		return validateUpstreamProxy(c)
+	}
+	if err := validateUpstreamProxy(c); err != nil {
+		return err
+	}
+	return validateProviderEndpoint(c.EffectiveServer(), c.EffectivePort())
+}
+
+// TailscaleHosts strips transport ports and returns distinct, host-only bypasses.
+func (c UpstreamProxyConfig) TailscaleHosts() ([]netip.Addr, error) {
+	var hosts []netip.Addr
+	seen := make(map[netip.Addr]bool)
+	for _, endpoint := range c.TailscaleOuterEndpoints {
+		raw := strings.TrimSpace(endpoint)
+		ip, err := netip.ParseAddr(raw)
+		if err != nil {
+			ep, err := netip.ParseAddrPort(raw)
+			if err != nil || ep.Port() == 0 {
+				return nil, fmt.Errorf("invalid Tailscale endpoint %q", endpoint)
+			}
+			ip = ep.Addr()
+		}
+		ip = ip.Unmap()
+		if !ip.IsGlobalUnicast() || ip.Zone() != "" {
+			return nil, fmt.Errorf("invalid Tailscale host %q", endpoint)
+		}
+		if !seen[ip] {
+			hosts = append(hosts, ip)
+			seen[ip] = true
+		}
+	}
+	return hosts, nil
+}
+
+func validRuleToken(value string) bool {
+	if strings.TrimSpace(value) != value || value == "" {
+		return false
+	}
+	if strings.ContainsAny(value, ",\t\n\r ") {
+		return false
+	}
+	return !hasControlChar(value)
+}
+
+func validDomainRule(value string) bool {
+	if !validRuleToken(value) {
+		return false
+	}
+	return !strings.ContainsAny(value, "/:")
+}
+
+func hasControlChar(value string) bool {
+	for _, r := range value {
+		if r < 0x20 || r == 0x7f {
+			return true
+		}
+	}
+	return false
+}
+
+func validPort(port int) bool {
+	return port > 0 && port <= 65535
+}
+
+func validOptionalPort(port int) bool {
+	return port >= 0 && port <= 65535
+}
+
+func validateL2TakeoverConfig(cfg L2TakeoverConfig) error {
+	if !cfg.Enabled {
+		return nil
+	}
+	if strings.TrimSpace(cfg.ARPAnnounceInterval) != "" {
+		interval, err := time.ParseDuration(strings.TrimSpace(cfg.ARPAnnounceInterval))
+		if err != nil || interval <= 0 {
+			return fmt.Errorf("l2_takeover.arp_announce_interval must be a positive duration")
+		}
+	}
+	if strings.TrimSpace(cfg.IdleReclaimTimeout) != "" {
+		timeout, err := time.ParseDuration(strings.TrimSpace(cfg.IdleReclaimTimeout))
+		if err != nil || timeout <= 0 {
+			return fmt.Errorf("l2_takeover.idle_reclaim_timeout must be a positive duration")
+		}
+	}
+	if cfg.MaxSelectedHosts < 1 || cfg.MaxSelectedHosts > 4096 {
+		return fmt.Errorf("l2_takeover.max_selected_hosts must be between 1 and 4096")
+	}
+	return nil
+}

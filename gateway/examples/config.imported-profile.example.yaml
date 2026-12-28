@@ -1,0 +1,51 @@
+gateway:
+  interface: "en0"
+  lan_ip: "192.168.50.1"
+  upstream_interface: "en0"
+
+dhcp:
+  binary: "dnsmasq"
+  enabled: true
+  range_start: "192.168.50.100"
+  range_end: "192.168.50.200"
+  lease_time: "12h"
+  domain: "lan"
+
+# Optional JSON control-plane file for fixed device leases and per-device
+# mihomo policy overlays. Imported rules remain the global layer.
+device_policy:
+  file: ""
+
+dns:
+  listen: "192.168.50.1"
+  port: 53
+  # OpenSurge owns DNS even in imported mode so fake-IP and TUN stay aligned.
+  upstream: "127.0.0.1#1053"
+
+mihomo:
+  binary: "./bin/mihomo"
+  config: "./runtime/mihomo.yaml"
+  profile_mode: "imported"
+  profile: "./mihomo-profile.example.yaml"
+  mixed_port: 7890
+  redir_port: 0
+  api_addr: "127.0.0.1:9090"
+  secret: ""
+
+pf:
+  anchor_name: "com.apple/open_mihomo_gateway"
+  redirect_tcp_to: 0
+
+transparent:
+  mode: "off"
+  tun_device: "utun123"
+  tun_stack: "mixed"
+  tun_auto_route: true
+  tun_auto_detect_interface: false
+  tun_strict_route: false
+
+local_system_proxy:
+  enabled: false
+
+runtime:
+  dir: "./runtime"

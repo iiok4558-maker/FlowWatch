@@ -1,0 +1,2216 @@
+package controlapi
+
+import (
+	"bytes"
+	"context"
+	"crypto/rand"
+	"crypto/sha256"
+	"crypto/subtle"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"os"
+	"path/filepath"
+	"regexp"
+	"strings"
+	"sync"
+	"time"
+
+	"open-mihomo-gateway/internal/config"
+	"open-mihomo-gateway/internal/device"
+	"open-mihomo-gateway/internal/doctor"
+	"open-mihomo-gateway/internal/gateway"
+	"open-mihomo-gateway/internal/macosnetwork"
+	"open-mihomo-gateway/internal/mihomo"
+	"open-mihomo-gateway/internal/runtime"
+)
+
+type Options struct {
+	ConfigPath        string
+	Addr              string
+	ExtraAddrs        []string
+	StoreDir          string
+	OwnerMode         bool
+	V2Mode            bool
+	Version           string
+	Commit            string
+	ControlLogPath    string
+	OwnerExecutor     OwnerBoundaryExecutor
+	V2Helper          V2HelperRunner
+	Runner            ActionRunner
+	NetworkRunner     NetworkRunner
+	ConfigRunner      ConfigurationRunner
+	DiscoverNetwork   func(context.Context, string, string) (macosnetwork.Snapshot, error)
+	ListInterfaces    func(context.Context) ([]macosnetwork.InterfaceOption, error)
+	DiscoverNeighbors func(context.Context, string) ([]macosnetwork.Neighbor, error)
+
+	DiscoverHostIdentity func(context.Context) (macosnetwork.HostIdentity, error)
+	DeploymentRecordPath string
+
+	PingRouter    func(context.Context, string) error
+	HostMetrics   func(context.Context) V2HostMetrics
+	ServiceStatus func(context.Context) V2BackgroundServices
+	Static        http.Handler
+	Credentials   SourceCredentialStore
+}
+
+type Server struct {
+	configPath        string
+	addr              string
+	extraAddrs        []string
+	ownerMode         bool
+	v2Mode            bool
+	quality           qualityCache
+	v2DevicesMu       sync.Mutex
+	policyWake        chan struct{}
+	lastPolicy        []policyBinding
+	metricsMu         sync.Mutex
+	metricsAt         time.Time
+	metrics           V2HostMetrics
+	serviceMu         sync.Mutex
+	serviceAt         time.Time
+	cachedServices    V2BackgroundServices
+	version           string
+	commit            string
+	controlLogPath    string
+	ownerExecutor     OwnerBoundaryExecutor
+	v2Helper          V2HelperRunner
+	store             *Store
+	runner            ActionRunner
+	networkRunner     NetworkRunner
+	configRunner      ConfigurationRunner
+	discoverNetwork   func(context.Context, string, string) (macosnetwork.Snapshot, error)
+	listInterfaces    func(context.Context) ([]macosnetwork.InterfaceOption, error)
+	discoverNeighbors func(context.Context, string) ([]macosnetwork.Neighbor, error)
+
+	discoverHostIdentity func(context.Context) (macosnetwork.HostIdentity, error)
+	deploymentRecordPath string
+
+	pingRouter        func(context.Context, string) error
+	hostMetrics       func(context.Context) V2HostMetrics
+	serviceStatus     func(context.Context) V2BackgroundServices
+	static            http.Handler
+	credentials       SourceCredentialStore
+	fetchConnections  func(context.Context, config.Config) (mihomo.ConnectionsSnapshot, error)
+	fetchProxyHealth  func(context.Context, config.Config) (mihomo.ProxyHealthSnapshot, error)
+	fetchLocalRouting func(context.Context, config.Config) (mihomo.LocalRoutingSnapshot, error)
+	setLocalRouting   func(context.Context, config.Config, string, string) (mihomo.LocalRoutingSnapshot, error)
+	measureProxyDelay func(context.Context, config.Config, string, string, time.Duration) mihomo.ProxyDelayResult
+	probeConnectivity func(context.Context, config.Config, ConnectivityTarget) ConnectivityResult
+	trafficSampler    *trafficRateSampler
+	token             string
+	adminPasscode     string
+	adminPasscodeHash string
+	needsSetup        bool
+	baseURL           string
+	allowedHosts      map[string]bool
+	allowedOrigins    map[string]bool
+
+	mu                sync.Mutex
+	sessions          map[string]webSession
+	bootstraps        map[string]bootstrapGrant
+	failedLoginCount  int
+	loginBlockedUntil time.Time
+}
+
+type bootstrapGrant struct {
+	expires time.Time
+	path    string
+	setup   bool
+}
+
+const webSessionIdleTimeout = 12 * time.Hour
+
+func New(options Options) (*Server, error) {
+	if !options.OwnerMode && options.ConfigPath == "" {
+		return nil, fmt.Errorf("config path is required")
+	}
+	configPath := ""
+	if options.ConfigPath != "" {
+		var err error
+		configPath, err = filepath.Abs(options.ConfigPath)
+		if err != nil {
+			return nil, err
+		}
+	}
+	if options.Addr == "" {
+		options.Addr = "127.0.0.1:61767"
+	}
+	host, _, err := net.SplitHostPort(options.Addr)
+	if err != nil || (host != "127.0.0.1" && host != "localhost") {
+		return nil, fmt.Errorf("control API must listen on loopback IPv4")
+	}
+	if options.StoreDir == "" {
+		home, err := os.UserHomeDir()
+		if err != nil {
+			return nil, err
+		}
+		options.StoreDir = filepath.Join(home, "Library", "Application Support", "OpenSurge")
+	}
+	store := NewStore(options.StoreDir)
+	if err := store.Ensure(); err != nil {
+		return nil, err
+	}
+	token, err := store.Token()
+	if err != nil {
+		return nil, err
+	}
+	authState, err := store.LoadAdminAuthState()
+	if err != nil {
+		return nil, err
+	}
+	if authState.NeedsSetup {
+		if err := store.EnsureSetupToken(); err != nil {
+			return nil, err
+		}
+	}
+	for _, extra := range options.ExtraAddrs {
+		eh, _, eErr := net.SplitHostPort(extra)
+		if eErr != nil {
+			return nil, fmt.Errorf("invalid extra listen address %q", extra)
+		}
+		ip := net.ParseIP(eh)
+		_, cgnat, _ := net.ParseCIDR("100.64.0.0/10")
+		if eh != "127.0.0.1" && eh != "localhost" && (ip == nil || ip.To4() == nil || !cgnat.Contains(ip.To4())) {
+			return nil, fmt.Errorf("extra listen address %q must be loopback or Tailscale CGNAT IPv4", extra)
+		}
+	}
+	if !options.OwnerMode {
+		if options.Runner == nil {
+			options.Runner = HelperClient{SocketPath: "/var/run/opensurge/helper.sock"}
+		}
+		if options.NetworkRunner == nil {
+			if runner, ok := options.Runner.(NetworkRunner); ok {
+				options.NetworkRunner = runner
+			} else {
+				options.NetworkRunner = HelperClient{SocketPath: "/var/run/opensurge/helper.sock"}
+			}
+		}
+		if options.ConfigRunner == nil {
+			if runner, ok := options.Runner.(ConfigurationRunner); ok {
+				options.ConfigRunner = runner
+			} else {
+				options.ConfigRunner = HelperClient{SocketPath: "/var/run/opensurge/helper.sock"}
+			}
+		}
+		if options.DiscoverNetwork == nil {
+			options.DiscoverNetwork = macosnetwork.Discover
+		}
+		if options.ListInterfaces == nil {
+			options.ListInterfaces = macosnetwork.ListInterfaces
+		}
+		if options.DiscoverHostIdentity == nil {
+			options.DiscoverHostIdentity = macosnetwork.DiscoverHostIdentity
+		}
+		if options.DiscoverNeighbors == nil {
+			options.DiscoverNeighbors = func(ctx context.Context, iface string) ([]macosnetwork.Neighbor, error) {
+				rows, err := macosnetwork.DiscoverNeighbors(ctx, iface)
+				if options.V2Mode && iface != "" {
+					rows = append(rows, macosnetwork.IPv6Neighbors(ctx, iface)...)
+				}
+				return rows, err
+			}
+		}
+		if options.PingRouter == nil {
+			options.PingRouter = macosnetwork.PingRouter
+		}
+		if options.Credentials == nil {
+			fileCredentials := NewFileCredentialStore(store.Dir())
+			if err := migrateSourceCredentials(context.Background(), store, fileCredentials); err != nil {
+				return nil, err
+			}
+			if err := migrateLegacyKeychainCredentials(context.Background(), store, fileCredentials, LegacyKeychainCredentialReader{}); err != nil {
+				return nil, err
+			}
+			options.Credentials = fileCredentials
+		} else if err := migrateSourceCredentials(context.Background(), store, options.Credentials); err != nil {
+			return nil, err
+		}
+	}
+	if options.OwnerMode && options.OwnerExecutor == nil {
+		options.OwnerExecutor = OwnerHelperClient{SocketPath: DefaultOwnerHelperSocket}
+	}
+	srv := &Server{
+		configPath:        configPath,
+		addr:              options.Addr,
+		extraAddrs:        append([]string(nil), options.ExtraAddrs...),
+		ownerMode:         options.OwnerMode,
+		v2Mode:            options.V2Mode,
+		version:           firstNonEmpty(options.Version, "1.0.0"),
+		commit:            options.Commit,
+		controlLogPath:    options.ControlLogPath,
+		ownerExecutor:     options.OwnerExecutor,
+		v2Helper:          options.V2Helper,
+		store:             store,
+		runner:            options.Runner,
+		networkRunner:     options.NetworkRunner,
+		configRunner:      options.ConfigRunner,
+		discoverNetwork:   options.DiscoverNetwork,
+		listInterfaces:    options.ListInterfaces,
+		discoverNeighbors: options.DiscoverNeighbors,
+
+		discoverHostIdentity: options.DiscoverHostIdentity,
+		deploymentRecordPath: options.DeploymentRecordPath, policyWake: make(chan struct{}, 1),
+
+		pingRouter:        options.PingRouter,
+		hostMetrics:       options.HostMetrics,
+		serviceStatus:     options.ServiceStatus,
+		static:            options.Static,
+		credentials:       options.Credentials,
+		fetchConnections:  mihomo.FetchConnections,
+		fetchProxyHealth:  mihomo.FetchProxyHealth,
+		fetchLocalRouting: mihomo.FetchLocalRouting,
+		setLocalRouting:   mihomo.SetLocalRouting,
+		measureProxyDelay: mihomo.MeasureProxyDelay,
+		probeConnectivity: probeConnectivityTarget,
+		trafficSampler:    newTrafficRateSampler(),
+		token:             token,
+		adminPasscode:     authState.LegacyPasscode,
+		adminPasscodeHash: authState.Hash,
+		needsSetup:        authState.NeedsSetup,
+		baseURL:           "http://" + options.Addr,
+		sessions:          map[string]webSession{},
+		bootstraps:        map[string]bootstrapGrant{},
+	}
+	srv.normalizeAllowedHosts(options.Addr, options.ExtraAddrs)
+	return srv, nil
+}
+
+func (s *Server) BootstrapURL() string {
+	return s.bootstrapURLFor("dashboard")
+}
+
+func (s *Server) bootstrapURLFor(path string) string {
+	path = allowedWebPath(path)
+	code := randomToken(24)
+	s.mu.Lock()
+	s.bootstraps[code] = bootstrapGrant{expires: time.Now().Add(30 * time.Second), path: path}
+	s.mu.Unlock()
+	return s.baseURL + "/bootstrap?code=" + code
+}
+
+func (s *Server) Handler() http.Handler {
+	if s.ownerMode {
+		return s.ownerHandler()
+	}
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /bootstrap", s.exchangeBootstrap)
+	mux.HandleFunc("POST /api/v1/session/bootstrap", s.handleSessionBootstrap)
+	mux.HandleFunc("GET /api/v1/auth/session", s.handleAuthSession)
+	mux.HandleFunc("POST /api/v1/auth/setup/grant", s.handleAuthSetupGrant)
+	mux.HandleFunc("POST /api/v1/auth/setup", s.handleAuthSetup)
+	mux.HandleFunc("POST /api/v1/auth/login", s.handleAuthLogin)
+	mux.HandleFunc("POST /api/v1/auth/logout", s.handleAuthLogout)
+	for _, route := range []string{"GET /api/v1/v2/deployment/auth", "POST /api/v1/v2/deployment/auth", "DELETE /api/v1/v2/deployment/auth", "POST /api/v1/v2/deployment/auth/clear"} {
+		mux.Handle(route, s.auth(http.HandlerFunc(s.handleRouterAuth)))
+	}
+	mux.Handle("GET /api/v1/v2/deployment", s.auth(http.HandlerFunc(s.deployment)))
+	mux.Handle("POST /api/v1/v2/deployment", s.auth(http.HandlerFunc(s.deployment)))
+	mux.Handle("GET /api/v1/v2/quality", s.auth(http.HandlerFunc(s.handleQuality)))
+	mux.Handle("POST /api/v1/v2/devices/{id}/alias", s.auth(http.HandlerFunc(s.handleAlias)))
+	mux.Handle("GET /api/v1/v2/overview", s.auth(http.HandlerFunc(s.handleV2Overview)))
+	mux.Handle("GET /api/v1/v2/devices", s.auth(http.HandlerFunc(s.handleV2Devices)))
+	mux.Handle("POST /api/v1/v2/devices/batch-proxy", s.auth(http.HandlerFunc(s.handleV2BatchProxy)))
+	mux.Handle("POST /api/v1/v2/devices/enroll", s.auth(http.HandlerFunc(s.handleV2DeviceEnroll)))
+	mux.Handle("POST /api/v1/v2/devices/{id}/proxy", s.auth(http.HandlerFunc(s.handleV2DeviceProxy)))
+	mux.Handle("POST /api/v1/v2/devices/{id}/reset-policy", s.auth(http.HandlerFunc(s.handleV2DeviceResetPolicy)))
+	mux.Handle("POST /api/v1/v2/devices/{id}/unenroll", s.auth(http.HandlerFunc(s.handleV2DeviceUnenroll)))
+	mux.Handle("GET /api/v1/v2/traffic", s.auth(http.HandlerFunc(s.handleV2Traffic)))
+	mux.Handle("GET /api/v1/v2/providers", s.auth(http.HandlerFunc(s.handleV2Providers)))
+	mux.Handle("POST /api/v1/v2/providers/refresh", s.auth(http.HandlerFunc(s.handleV2ProvidersRefresh)))
+	mux.Handle("POST /api/v1/v2/providers/select", s.auth(http.HandlerFunc(s.handleV2ProvidersSelect)))
+	mux.Handle("GET /api/v1/v2/logs", s.auth(http.HandlerFunc(s.handleV2Logs)))
+	mux.Handle("GET /api/v1/v2/settings", s.auth(http.HandlerFunc(s.handleV2Settings)))
+	mux.Handle("GET /api/v1/v2/diagnostics/export", s.auth(http.HandlerFunc(s.handleV2DiagnosticsExport)))
+	// R4.0 generic network, router compatibility, custom VPN providers, IPv6 lifecycle, and dual-stack Ledger V3 APIs.
+	mux.Handle("GET /api/v1/v2/network/environment", s.auth(http.HandlerFunc(s.handleR4NetworkEnvironment)))
+	mux.Handle("GET /api/v1/v2/router/compatibility", s.auth(http.HandlerFunc(s.handleR4RouterCompatibility)))
+	mux.Handle("GET /api/v1/v2/providers/custom", s.auth(http.HandlerFunc(s.handleR4CustomProviders)))
+	mux.Handle("POST /api/v1/v2/providers/custom", s.auth(http.HandlerFunc(s.handleR4CustomProviders)))
+	mux.Handle("DELETE /api/v1/v2/providers/custom/{id}", s.auth(http.HandlerFunc(s.handleR4CustomProviderDelete)))
+	mux.Handle("GET /api/v1/v2/providers/selection", s.auth(http.HandlerFunc(s.handleR4ProviderSelection)))
+	mux.Handle("POST /api/v1/v2/providers/selection", s.auth(http.HandlerFunc(s.handleR4ProviderSelection)))
+	mux.Handle("GET /api/v1/v2/ipv6/lifecycle", s.auth(http.HandlerFunc(s.handleR4IPv6Lifecycle)))
+	mux.Handle("GET /api/v1/v2/ipv6/mode", s.auth(http.HandlerFunc(s.handleR4_2IPv6Mode)))
+	mux.Handle("POST /api/v1/v2/ipv6/mode", s.auth(http.HandlerFunc(s.handleR4_2IPv6Mode)))
+	mux.Handle("GET /api/v1/v2/traffic/dual-stack", s.auth(http.HandlerFunc(s.handleR4DualStackTraffic)))
+	mux.Handle("GET /api/v1/overview", s.auth(http.HandlerFunc(s.handleOverview)))
+	mux.Handle("GET /api/v1/config", s.auth(http.HandlerFunc(s.handleControlConfig)))
+	mux.Handle("PUT /api/v1/config", s.auth(http.HandlerFunc(s.handleControlConfig)))
+	mux.Handle("GET /api/v1/menubar", s.auth(http.HandlerFunc(s.handleMenuBar)))
+	mux.Handle("GET /api/v1/gateway/plan", s.auth(http.HandlerFunc(s.handleGatewayPlan)))
+	mux.Handle("POST /api/v1/gateway/plan", s.auth(http.HandlerFunc(s.handleGatewayPlan)))
+	mux.Handle("POST /api/v1/gateway/start", s.auth(http.HandlerFunc(s.handleGatewayAction)))
+	mux.Handle("POST /api/v1/gateway/stop", s.auth(http.HandlerFunc(s.handleGatewayAction)))
+	mux.Handle("POST /api/v1/gateway/reload", s.auth(http.HandlerFunc(s.handleGatewayAction)))
+	mux.Handle("POST /api/v1/gateway/restart-mihomo", s.auth(http.HandlerFunc(s.handleGatewayAction)))
+	mux.Handle("GET /api/v1/recovery", s.auth(http.HandlerFunc(s.handleRecovery)))
+	mux.Handle("POST /api/v1/recovery", s.auth(http.HandlerFunc(s.handleRecovery)))
+	mux.Handle("GET /api/v1/recovery/card", s.auth(http.HandlerFunc(s.handleRecoveryCard)))
+	mux.Handle("POST /api/v1/recovery/discard", s.auth(http.HandlerFunc(s.handleRecoveryDiscard)))
+	mux.Handle("POST /api/v1/recovery/prepare", s.auth(http.HandlerFunc(s.handleRecoveryPrepare)))
+	mux.Handle("POST /api/v1/recovery/abandon-takeover", s.auth(http.HandlerFunc(s.handleAbandonTakeover)))
+	mux.Handle("POST /api/v1/recovery/router-restored", s.auth(http.HandlerFunc(s.handleRouterRestored)))
+	mux.Handle("POST /api/v1/recovery/manual-finish", s.auth(http.HandlerFunc(s.handleManualRecoveryFinish)))
+	mux.Handle("POST /api/v1/recovery/client-validated", s.auth(http.HandlerFunc(s.handleClientValidated)))
+	mux.Handle("POST /api/v1/recovery/client-validation-skip", s.auth(http.HandlerFunc(s.handleClientValidationSkip)))
+	mux.Handle("POST /api/v1/recovery/keep-static", s.auth(http.HandlerFunc(s.handleKeepStaticFinish)))
+	mux.Handle("GET /api/v1/network/discovery", s.auth(http.HandlerFunc(s.handleNetworkDiscovery)))
+	mux.Handle("GET /api/v1/network/interfaces", s.auth(http.HandlerFunc(s.handleNetworkInterfaces)))
+	mux.Handle("POST /api/v1/network/apply-static", s.auth(http.HandlerFunc(s.handleApplyStatic)))
+	mux.Handle("POST /api/v1/network/dhcp-probe", s.auth(http.HandlerFunc(s.handleDHCPProbe)))
+	mux.Handle("POST /api/v1/network/restore-dhcp", s.auth(http.HandlerFunc(s.handleRestoreDHCP)))
+	mux.Handle("GET /api/v1/sources", s.auth(http.HandlerFunc(s.handleSources)))
+	mux.Handle("POST /api/v1/sources", s.auth(http.HandlerFunc(s.handleSources)))
+	mux.Handle("POST /api/v1/sources/{id}/refresh", s.auth(http.HandlerFunc(s.handleSourceRefresh)))
+	mux.Handle("POST /api/v1/sources/{id}/apply", s.auth(http.HandlerFunc(s.handleSourceApply)))
+	mux.Handle("GET /api/v1/device-policy", s.auth(http.HandlerFunc(s.handleDevicePolicy)))
+	mux.Handle("PUT /api/v1/device-policy", s.auth(http.HandlerFunc(s.handleDevicePolicy)))
+	mux.Handle("GET /api/v1/devices", s.auth(http.HandlerFunc(s.handleDevices)))
+	mux.Handle("GET /api/v1/device-traffic", s.auth(http.HandlerFunc(s.handleDeviceTraffic)))
+	mux.Handle("POST /api/v1/devices/{device}/selectors/{slot}", s.auth(http.HandlerFunc(s.handleDeviceSelection)))
+	mux.Handle("GET /api/v1/policies", s.auth(http.HandlerFunc(s.handlePolicies)))
+	mux.Handle("POST /api/v1/policies/{group}/selection", s.auth(http.HandlerFunc(s.handlePolicySelection)))
+	mux.Handle("GET /api/v1/local-routing", s.auth(http.HandlerFunc(s.handleLocalRouting)))
+	mux.Handle("POST /api/v1/local-routing", s.auth(http.HandlerFunc(s.handleLocalRouting)))
+	mux.Handle("GET /api/v1/proxy-health", s.auth(http.HandlerFunc(s.handleProxyHealth)))
+	mux.Handle("POST /api/v1/proxy-health/tests", s.auth(http.HandlerFunc(s.handleProxyHealthTests)))
+	mux.Handle("GET /api/v1/connectivity", s.auth(http.HandlerFunc(s.handleConnectivity)))
+	mux.Handle("POST /api/v1/connectivity/tests", s.auth(http.HandlerFunc(s.handleConnectivityTests)))
+	mux.Handle("GET /api/v1/providers", s.auth(http.HandlerFunc(s.handleProviders)))
+	mux.Handle("GET /api/v1/diagnostics", s.auth(http.HandlerFunc(s.handleDiagnostics)))
+	mux.Handle("POST /api/v1/providers/{name}/refresh", s.auth(http.HandlerFunc(s.handleProviderRefresh)))
+	mux.Handle("GET /api/v1/operations/{id}", s.auth(http.HandlerFunc(s.handleOperation)))
+	mux.Handle("GET /api/v1/operations", s.auth(http.HandlerFunc(s.handleOperations)))
+	mux.Handle("GET /api/v1/events", s.auth(http.HandlerFunc(s.handleEvents)))
+	if s.static != nil {
+		mux.Handle("/", s.static)
+	} else {
+		mux.HandleFunc("/", func(w http.ResponseWriter, _ *http.Request) {
+			http.Error(w, "Web UI is not built", http.StatusServiceUnavailable)
+		})
+	}
+	if s.v2Mode {
+		return s.securityHeaders(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Method != http.MethodGet && r.Method != http.MethodHead && strings.HasPrefix(r.URL.Path, "/api/") &&
+				!strings.HasPrefix(r.URL.Path, "/api/v1/v2/") && !strings.HasPrefix(r.URL.Path, "/api/v1/auth/") {
+				switch r.URL.Path {
+				case "/api/v1/gateway/start", "/api/v1/gateway/stop", "/api/v1/gateway/reload":
+				default:
+					writeError(w, http.StatusNotFound, "not_found", "action is unavailable in V2")
+					return
+				}
+			}
+			mux.ServeHTTP(w, r)
+		}))
+	}
+	return s.securityHeaders(mux)
+}
+
+func (s *Server) handleControlConfig(w http.ResponseWriter, r *http.Request) {
+	cfg, err := config.Load(s.configPath)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "config_invalid", err.Error())
+		return
+	}
+	revision := fileDigest(s.configPath)
+	if r.Method == http.MethodGet {
+		w.Header().Set("ETag", `"`+revision+`"`)
+		writeJSON(w, http.StatusOK, controlConfigFrom(cfg, revision))
+		return
+	}
+	recovery, _ := s.store.Recovery()
+	if recovery.Required && recovery.Stage != RecoveryPrepared {
+		writeError(w, http.StatusConflict, "recovery_required", "finish network recovery before editing topology")
+		return
+	}
+	match := strings.Trim(r.Header.Get("If-Match"), `"`)
+	if match == "" || match != revision {
+		writeError(w, http.StatusConflict, "revision_conflict", "If-Match must contain the current config revision")
+		return
+	}
+	var input ControlConfig
+	if err := decodeJSON(r, &input, 256<<10); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_request", err.Error())
+		return
+	}
+	payload, _ := json.Marshal(input)
+	newRevision, err := s.configRunner.ApplyControlConfig(r.Context(), s.configPath, match, payload)
+	if err != nil {
+		status, code := http.StatusUnprocessableEntity, "config_validation_failed"
+		if strings.Contains(err.Error(), "revision conflict") {
+			status, code = http.StatusConflict, "revision_conflict"
+		}
+		if strings.Contains(err.Error(), "must be stopped") {
+			status, code = http.StatusConflict, "gateway_running"
+		}
+		writeError(w, status, code, err.Error())
+		return
+	}
+	cfg, err = config.Load(s.configPath)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "config_reload_failed", err.Error())
+		return
+	}
+	if recovery.Stage == RecoveryPrepared {
+		if err := s.store.DiscardPreparedRecovery(cfg.Gateway.Mode); err != nil {
+			writeError(w, http.StatusInternalServerError, "recovery_discard_failed", "configuration was saved but the prepared recovery card could not be discarded: "+err.Error())
+			return
+		}
+	} else if err := s.store.SaveRecovery(RecoveryState{SchemaVersion: SchemaVersion, Stage: RecoveryIdle, Topology: cfg.Gateway.Mode}); err != nil {
+		writeError(w, http.StatusInternalServerError, "recovery_write_failed", err.Error())
+		return
+	}
+	w.Header().Set("ETag", `"`+newRevision+`"`)
+	writeJSON(w, http.StatusOK, controlConfigFrom(cfg, newRevision))
+}
+
+func controlConfigFrom(cfg config.Config, revision string) ControlConfig {
+	dnsUpstream := strings.TrimSpace(cfg.DNS.Upstream)
+	if dnsUpstream == "" {
+		dnsUpstream = config.MihomoDNSUpstream
+	}
+	return ControlConfig{
+		SchemaVersion: SchemaVersion, Revision: revision,
+		Gateway:          GatewayConfigInput{Mode: cfg.Gateway.Mode, Interface: cfg.Gateway.Interface, LANIP: cfg.Gateway.LANIP, UpstreamInterface: cfg.Gateway.UpstreamInterface},
+		DHCP:             DHCPConfigInput{Enabled: cfg.DHCP.Enabled, RangeStart: cfg.DHCP.RangeStart, RangeEnd: cfg.DHCP.RangeEnd, LeaseTime: cfg.DHCP.LeaseTime, Domain: cfg.DHCP.Domain},
+		DNS:              DNSConfigInput{Listen: cfg.DNS.Listen, Upstream: dnsUpstream},
+		Transparent:      TransparentConfigInput{Mode: cfg.Transparent.Mode, StrictRoute: cfg.Transparent.TUNStrictRoute},
+		LocalSystemProxy: LocalSystemProxyConfigInput{Enabled: cfg.LocalSystemProxy.Enabled},
+		DevicePolicy:     DevicePolicyConfigInput{Enabled: cfg.DevicePolicy.File != "", ProtectedIPv4: append([]string{}, cfg.DevicePolicy.ProtectedIPv4...)},
+	}
+}
+
+func (s *Server) Serve(ctx context.Context) error {
+	listener, err := net.Listen("tcp4", s.addr)
+	if err != nil {
+		return err
+	}
+	defer listener.Close()
+	listeners := []net.Listener{listener}
+	for _, extra := range s.extraAddrs {
+		ln, lErr := net.Listen("tcp4", extra)
+		if lErr != nil {
+			for _, open := range listeners {
+				_ = open.Close()
+			}
+			return fmt.Errorf("listen extra address %s: %w", extra, lErr)
+		}
+		defer ln.Close()
+		listeners = append(listeners, ln)
+	}
+	descriptor := map[string]any{"schema_version": SchemaVersion, "url": s.baseURL, "extra_addrs": s.extraAddrs, "pid": os.Getpid()}
+	data, _ := json.MarshalIndent(descriptor, "", "  ")
+	if err := writeAtomic(filepath.Join(s.store.Dir(), "control-endpoint.json"), append(data, '\n'), 0o600); err != nil {
+		return err
+	}
+	httpServer := &http.Server{Handler: s.Handler(), ReadHeaderTimeout: 5 * time.Second, IdleTimeout: 30 * time.Second}
+	go func() {
+		<-ctx.Done()
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_ = httpServer.Shutdown(shutdownCtx)
+	}()
+	errCh := make(chan error, len(listeners))
+	for _, ln := range listeners {
+		go func(l net.Listener) {
+			errCh <- httpServer.Serve(l)
+		}(ln)
+	}
+	for range listeners {
+		if serveErr := <-errCh; serveErr != nil && !errors.Is(serveErr, http.ErrServerClosed) {
+			return serveErr
+		}
+	}
+	return nil
+}
+
+func (s *Server) securityHeaders(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !s.hostAllowed(r.Host) {
+			writeError(w, http.StatusForbidden, "invalid_host", "request host is not allowed")
+			return
+		}
+		w.Header().Set("X-Content-Type-Options", "nosniff")
+		w.Header().Set("X-Frame-Options", "DENY")
+		w.Header().Set("Referrer-Policy", "no-referrer")
+		w.Header().Set("Content-Security-Policy", "default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'")
+		next.ServeHTTP(w, r)
+	})
+}
+
+func (s *Server) auth(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		bearer := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
+		bearerOK := secureEqual(bearer, s.token)
+		var sessionRec webSession
+		sessionOK := false
+		if cookieVal, rec, ok := s.currentSession(r); ok {
+			sessionOK = true
+			sessionRec = rec
+			setWebSessionCookie(w, cookieVal, time.Now())
+		}
+		if !bearerOK && !sessionOK {
+			writeError(w, http.StatusUnauthorized, "authentication_required", "open the Web GUI using an authenticated launcher link or admin passcode")
+			return
+		}
+		if !bearerOK && r.Method != http.MethodGet && r.Method != http.MethodHead {
+			origin := r.Header.Get("Origin")
+			if !s.originAllowed(origin) {
+				writeError(w, http.StatusForbidden, "origin_rejected", "mutation origin is not allowed")
+				return
+			}
+			if strings.HasPrefix(r.URL.Path, "/api/v1/v2/") || s.v2Mode {
+				if !secureEqual(r.Header.Get("X-CSRF-Token"), sessionRec.CSRFToken) {
+					writeError(w, http.StatusForbidden, "csrf_rejected", "missing or invalid CSRF token")
+					return
+				}
+			}
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+func (s *Server) exchangeBootstrap(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("Referrer-Policy", "no-referrer")
+	code := r.URL.Query().Get("code")
+	s.mu.Lock()
+	grant, ok := s.bootstraps[code]
+	if ok {
+		delete(s.bootstraps, code)
+	}
+	s.mu.Unlock()
+	if !ok || time.Now().After(grant.expires) {
+		http.Error(w, "Bootstrap link is invalid or expired", http.StatusUnauthorized)
+		return
+	}
+	if grant.setup {
+		if !isLocalLoopbackRequest(r) {
+			http.Error(w, "Initial setup is allowed only from localhost", http.StatusForbidden)
+			return
+		}
+		session := randomToken(32)
+		now := time.Now()
+		s.mu.Lock()
+		needsSetup := s.needsSetup
+		if needsSetup {
+			s.sessions[session] = webSession{
+				Expires:         now.Add(15 * time.Minute),
+				CSRFToken:       randomToken(24),
+				SetupAuthorized: true,
+			}
+		}
+		s.mu.Unlock()
+		if !needsSetup {
+			http.Redirect(w, r, "/", http.StatusFound)
+			return
+		}
+		setWebSessionCookie(w, session, now)
+		http.Redirect(w, r, "/", http.StatusFound)
+		return
+	}
+	session := randomToken(32)
+	now := time.Now()
+	s.mu.Lock()
+	s.sessions[session] = webSession{
+		Expires:   now.Add(webSessionIdleTimeout),
+		CSRFToken: randomToken(24),
+	}
+	s.mu.Unlock()
+	setWebSessionCookie(w, session, now)
+	http.Redirect(w, r, "/"+grant.path, http.StatusFound)
+}
+
+func setWebSessionCookie(w http.ResponseWriter, session string, now time.Time) {
+	http.SetCookie(w, &http.Cookie{
+		Name:     "opensurge_session",
+		Value:    session,
+		Path:     "/",
+		Expires:  now.Add(webSessionIdleTimeout),
+		MaxAge:   int(webSessionIdleTimeout / time.Second),
+		HttpOnly: true,
+		SameSite: http.SameSiteStrictMode,
+	})
+}
+
+func (s *Server) handleSessionBootstrap(w http.ResponseWriter, r *http.Request) {
+	bearer := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
+	if !secureEqual(bearer, s.token) {
+		writeError(w, http.StatusUnauthorized, "authentication_required", "native launcher token is invalid")
+		return
+	}
+	var request struct {
+		Path string `json:"path"`
+	}
+	if r.ContentLength > 0 {
+		if err := decodeJSON(r, &request, 16<<10); err != nil {
+			writeError(w, http.StatusBadRequest, "invalid_request", err.Error())
+			return
+		}
+	}
+	url := s.bootstrapURLFor(request.Path)
+	writeJSON(w, http.StatusCreated, BootstrapResponse{SchemaVersion: SchemaVersion, URL: url, ExpiresAt: time.Now().Add(30 * time.Second).UTC()})
+}
+
+func allowedWebPath(value string) string {
+	switch value {
+	case "network", "recovery":
+		return "network"
+	case "overview", "traffic", "logs", "settings", "sources", "devices", "policies", "connectivity", "diagnostics":
+		return value
+	default:
+		return "dashboard"
+	}
+}
+
+func (s *Server) handleOverview(w http.ResponseWriter, r *http.Request) {
+	overview, err := s.overview(r.Context())
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "overview_failed", err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, overview)
+}
+
+func (s *Server) overview(ctx context.Context) (Overview, error) {
+	cfg, desiredErr := config.Load(s.configPath)
+	if desiredErr != nil {
+		cfg, _ = config.LoadRuntime(s.configPath)
+	}
+	manager := gateway.New(cfg)
+	status, statusErr := manager.Status(ctx)
+	report := doctor.Run(cfg)
+	controlDoctorChecks := doctorChecksForControl(report.Checks)
+	paths := runtime.NewPaths(cfg)
+	leases, _ := device.LoadLeases(paths.LeaseFile)
+	if leases == nil {
+		leases = []device.Client{}
+	}
+	if cfg.DevicePolicy.Bundle != nil {
+		annotateRegisteredLeaseNames(leases, cfg.DevicePolicy.Bundle.Policy)
+	}
+	recovery, _ := s.store.Recovery()
+	desiredDigest := ""
+	if cfg.DevicePolicy.Bundle != nil {
+		desiredDigest = cfg.DevicePolicy.Bundle.Digest
+	}
+	desiredProfileDigest, profileDigestErr := config.MihomoProfileDigest(cfg)
+	appliedDigest := ""
+	appliedProfileDigest := ""
+	if state, exists, _ := runtime.LoadState(paths.StateFile); exists {
+		appliedDigest = state.DevicePolicyDigest
+		appliedProfileDigest = state.ProfileDigest
+	}
+	warnings := []string{}
+	if desiredErr != nil {
+		warnings = append(warnings, "desired configuration: "+desiredErr.Error())
+	}
+	if profileDigestErr != nil {
+		warnings = append(warnings, "desired imported profile: "+profileDigestErr.Error())
+	}
+	groups, groupErr := mihomo.FetchProxyGroups(ctx, cfg)
+	if groups == nil {
+		groups = []mihomo.ProxyGroup{}
+	}
+	groups = mihomo.VisibleProxyGroups(groups)
+	if groupErr != nil && status.Gateway == "running" {
+		warnings = append(warnings, "mihomo policies unavailable: "+groupErr.Error())
+	}
+	providers, providerErr := mihomo.FetchProviders(ctx, cfg)
+	providers = mihomo.VisibleProviders(providers)
+	if providers.ProxyProviders == nil {
+		providers.ProxyProviders = []mihomo.ProxyProvider{}
+	}
+	if providers.RuleProviders == nil {
+		providers.RuleProviders = []mihomo.RuleProvider{}
+	}
+	if providerErr != nil && status.Gateway == "running" {
+		warnings = append(warnings, "mihomo providers unavailable: "+providerErr.Error())
+	}
+	if status.TUNError != "" {
+		warnings = append(warnings, "mihomo TUN: "+status.TUNError)
+	}
+	return Overview{
+		SchemaVersion:        SchemaVersion,
+		Revision:             fileDigest(s.configPath),
+		Topology:             cfg.Gateway.Mode,
+		DesiredDigest:        desiredDigest,
+		AppliedDigest:        appliedDigest,
+		DesiredProfileDigest: desiredProfileDigest,
+		AppliedProfileDigest: appliedProfileDigest,
+		Drift:                desiredDigest != appliedDigest || desiredProfileDigest != appliedProfileDigest,
+		Warnings:             warnings,
+		Status:               status,
+		StatusError:          errorString(statusErr),
+		Doctor:               controlDoctorChecks,
+		DoctorHealthy:        doctorHealthyForControl(controlDoctorChecks),
+		Leases:               leases,
+		Policies:             groups,
+		Providers:            providers,
+		Recovery:             recovery,
+	}, nil
+}
+
+func (s *Server) handleMenuBar(w http.ResponseWriter, r *http.Request) {
+	overview, err := s.overview(r.Context())
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "menubar_unavailable", err.Error())
+		return
+	}
+	cfg, _ := config.LoadRuntime(s.configPath)
+	writeJSON(w, http.StatusOK, MenuBarStatus{
+		SchemaVersion: SchemaVersion, Revision: overview.Revision, Gateway: overview.Status.Gateway,
+		Topology: cfg.Gateway.Mode, LANIP: overview.Status.LANIP, DHCP: overview.Status.DHCP,
+		Mihomo: overview.Status.Mihomo, PFAnchor: overview.Status.PFAnchor, Forwarding: overview.Status.Forwarding,
+		TUN: overview.Status.TUN, TUNInterface: overview.Status.TUNInterface, TUNError: overview.Status.TUNError,
+		ClientCount: overview.Status.ClientCount, Drift: overview.Drift, DoctorHealthy: overview.DoctorHealthy,
+		Recovery: overview.Recovery.Required, RecoveryStage: overview.Recovery.Stage, Warnings: overview.Warnings,
+	})
+}
+
+func (s *Server) handleGatewayPlan(w http.ResponseWriter, r *http.Request) {
+	cfg, err := config.Load(s.configPath)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "config_invalid", err.Error())
+		return
+	}
+	request := GatewayPlanRequest{}
+	if r.Method == http.MethodPost && r.ContentLength != 0 {
+		if err := decodeJSON(r, &request, 64<<10); err != nil {
+			writeError(w, http.StatusBadRequest, "invalid_request", err.Error())
+			return
+		}
+	}
+	snapshot, err := s.discoverNetwork(r.Context(), request.NetworkService, cfg.Gateway.Interface)
+	if err != nil {
+		writeError(w, http.StatusUnprocessableEntity, "network_discovery_failed", err.Error())
+		return
+	}
+	plan := GatewayPlan{SchemaVersion: SchemaVersion, Revision: fileDigest(s.configPath), Topology: cfg.Gateway.Mode, Snapshot: snapshot, DHCPServers: []string{}, Warnings: []string{}, Blockers: []string{}}
+	plan.ProtectedIPv4 = uniqueStrings(append([]string{cfg.Gateway.LANIP, snapshot.Router}, cfg.DevicePolicy.ProtectedIPv4...))
+	if cfg.Gateway.Mode == config.GatewayModeSameWiFiDHCP {
+		if cfg.Gateway.Interface != cfg.Gateway.UpstreamInterface {
+			plan.Blockers = append(plan.Blockers, "same-LAN DHCP takeover requires one shared interface")
+		}
+		if snapshot.IPv4 != cfg.Gateway.LANIP {
+			plan.Blockers = append(plan.Blockers, fmt.Sprintf("Mac IPv4 %s differs from configured gateway.lan_ip %s", snapshot.IPv4, cfg.Gateway.LANIP))
+		}
+		if snapshot.IPv6Default {
+			plan.Warnings = append(plan.Warnings, "IPv6 default route is active; per-device IPv4 policy can be bypassed")
+		}
+		if err := s.pingRouter(r.Context(), snapshot.Router); err != nil {
+			plan.Blockers = append(plan.Blockers, "upstream router is not reachable: "+err.Error())
+		}
+		if request.RouterDHCPDisabled {
+			servers, err := s.networkRunner.ProbeDHCP(r.Context(), s.configPath, cfg.Gateway.Interface, 3*time.Second)
+			if err != nil {
+				plan.Blockers = append(plan.Blockers, "DHCP probe failed: "+err.Error())
+			} else {
+				plan.DHCPServers = servers
+			}
+			if len(plan.DHCPServers) > 0 {
+				plan.Blockers = append(plan.Blockers, "another DHCP server is still answering: "+strings.Join(plan.DHCPServers, ", "))
+			}
+		}
+	}
+	writeJSON(w, http.StatusOK, plan)
+}
+
+func (s *Server) handleGatewayAction(w http.ResponseWriter, r *http.Request) {
+	action := strings.TrimPrefix(r.URL.Path, "/api/v1/gateway/")
+	if action != "start" && action != "stop" && action != "reload" && action != "restart-mihomo" {
+		writeError(w, http.StatusNotFound, "not_found", "unknown gateway action")
+		return
+	}
+	id := r.Header.Get("Idempotency-Key")
+	if id != "" {
+		if existing, err := s.store.Operation(id); err == nil {
+			writeJSON(w, http.StatusAccepted, existing)
+			return
+		}
+	}
+	if s.v2Mode && (action == "start" || action == "stop" || action == "reload") {
+		gwState := "unknown"
+		if runner := s.v2Runner(); runner != nil {
+			if status, statusErr := runner.V2Status(r.Context(), s.configPath); statusErr == nil {
+				gwState = status.GatewayState
+			}
+		}
+		if allowed, code, reason := s.DeploymentActionGuard(action, gwState); !allowed {
+			writeError(w, http.StatusConflict, code, reason)
+			return
+		}
+	}
+	cfg, err := config.LoadRuntime(s.configPath)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "config_invalid", err.Error())
+		return
+	}
+	recovery, _ := s.store.Recovery()
+	if action == "start" && cfg.Gateway.Mode == config.GatewayModeSameWiFiDHCP {
+		if recovery.Stage != RecoveryRouterDHCPDisabledConfirmed {
+			writeError(w, http.StatusConflict, "recovery_precondition", "same-LAN DHCP takeover requires persisted confirmation that router DHCP is disabled")
+			return
+		}
+	}
+	if action == "reload" {
+		running := false
+		if s.v2Mode {
+			if runner := s.v2Runner(); runner != nil {
+				status, statusErr := runner.V2Status(r.Context(), s.configPath)
+				running = statusErr == nil && status.GatewayState == "running"
+			}
+		} else {
+			status, statusErr := gateway.New(cfg).Status(r.Context())
+			running = statusErr == nil && status.Gateway == "running"
+		}
+		if !running {
+			writeError(w, http.StatusConflict, "gateway_not_running", "reload requires a running gateway; use start instead")
+			return
+		}
+		if cfg.Gateway.Mode == config.GatewayModeSameWiFiDHCP && recovery.Stage != RecoveryGatewayActive && recovery.Stage != RecoveryClientValidated && recovery.Stage != RecoveryClientValidationSkipped {
+			writeError(w, http.StatusConflict, "recovery_precondition", "same-LAN DHCP takeover can reload only while the gateway is active")
+			return
+		}
+	}
+	if action == "restart-mihomo" {
+		_, exists, stateErr := runtime.LoadState(runtime.NewPaths(cfg).StateFile)
+		if stateErr != nil {
+			writeError(w, http.StatusInternalServerError, "runtime_state_invalid", stateErr.Error())
+			return
+		}
+		if !exists {
+			writeError(w, http.StatusConflict, "gateway_not_running", "restart-mihomo requires an active gateway runtime; use start instead")
+			return
+		}
+		if cfg.Gateway.Mode == config.GatewayModeSameWiFiDHCP && recovery.Stage != RecoveryGatewayActive && recovery.Stage != RecoveryClientValidated && recovery.Stage != RecoveryClientValidationSkipped {
+			writeError(w, http.StatusConflict, "recovery_precondition", "same-LAN DHCP takeover can restart mihomo only while the gateway is active")
+			return
+		}
+	}
+	if id == "" {
+		id = randomToken(12)
+	}
+	now := time.Now().UTC()
+	op := Operation{SchemaVersion: SchemaVersion, ID: id, Kind: action, State: "running", CreatedAt: now, UpdatedAt: now}
+	if err := s.store.SaveOperation(op); err != nil {
+		writeError(w, http.StatusInternalServerError, "operation_failed", err.Error())
+		return
+	}
+	go s.runOperation(op, cfg.Gateway.Mode, recovery)
+	writeJSON(w, http.StatusAccepted, op)
+}
+
+func (s *Server) runOperation(op Operation, topology string, recoveryBefore RecoveryState) {
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
+	defer cancel()
+	var err error
+	if s.v2Mode && (op.Kind == "start" || op.Kind == "stop" || op.Kind == "reload") {
+		err = s.runV2GatewayAction(ctx, op.Kind)
+	} else {
+		err = s.runner.Run(ctx, op.Kind, s.configPath)
+	}
+	op.UpdatedAt = time.Now().UTC()
+	if err != nil {
+		op.State = "failed"
+		op.Error = err.Error()
+		if op.Kind == "start" {
+			s.recordStartRecoveryFailure(topology, recoveryBefore, err)
+		}
+		if op.Kind == "reload" {
+			s.recordReloadRecoveryFailure(topology, recoveryBefore, err)
+		}
+	} else {
+		op.State = "succeeded"
+		if topology == config.GatewayModeSameWiFiDHCP && (op.Kind == "start" || op.Kind == "stop") {
+			recovery, _ := s.store.Recovery()
+			recovery.Topology = topology
+			if op.Kind == "start" {
+				recovery.Stage = RecoveryGatewayActive
+				recovery.ClientValidationSkipped = false
+			} else {
+				recovery.Stage = RecoveryGatewayStopped
+			}
+			recovery.Required = true
+			_ = s.store.SaveRecovery(recovery)
+		}
+	}
+	_ = s.store.SaveOperation(op)
+}
+
+func (s *Server) recordStartRecoveryFailure(topology string, recoveryBefore RecoveryState, startErr error) {
+	if topology != config.GatewayModeSameWiFiDHCP || recoveryBefore.Stage != RecoveryRouterDHCPDisabledConfirmed {
+		return
+	}
+	cfg, err := config.LoadRuntime(s.configPath)
+	if err != nil {
+		return
+	}
+	if _, exists, stateErr := runtime.LoadState(runtime.NewPaths(cfg).StateFile); stateErr != nil || exists {
+		return
+	}
+	recoveryBefore.Required = true
+	appendRecoveryNote(&recoveryBefore, "gateway start failed and runtime changes were rolled back; router DHCP may remain disabled; resolve the error and retry, or abandon takeover and recover the LAN: "+startErr.Error())
+	_ = s.store.SaveRecovery(recoveryBefore)
+}
+
+func (s *Server) recordReloadRecoveryFailure(topology string, recoveryBefore RecoveryState, reloadErr error) {
+	if topology != config.GatewayModeSameWiFiDHCP || strings.Contains(reloadErr.Error(), "reload stop failed") {
+		return
+	}
+	cfg, err := config.LoadRuntime(s.configPath)
+	if err != nil {
+		return
+	}
+	_, exists, stateErr := runtime.LoadState(runtime.NewPaths(cfg).StateFile)
+	restartFailed := strings.Contains(reloadErr.Error(), "reload start failed after gateway stop")
+	if stateErr != nil || (!restartFailed && exists) {
+		return
+	}
+	recoveryBefore.Topology = topology
+	recoveryBefore.Stage = RecoveryRouterDHCPDisabledConfirmed
+	recoveryBefore.Required = true
+	if recoveryBefore.RecoveryNotes != "" {
+		recoveryBefore.RecoveryNotes += "; "
+	}
+	recoveryBefore.RecoveryNotes += "gateway reload failed after services stopped; router DHCP remains disabled; retry start or recover the LAN"
+	_ = s.store.SaveRecovery(recoveryBefore)
+}
+
+func (s *Server) handleOperation(w http.ResponseWriter, r *http.Request) {
+	op, err := s.store.Operation(r.PathValue("id"))
+	if errors.Is(err, os.ErrNotExist) {
+		writeError(w, http.StatusNotFound, "operation_not_found", "operation not found")
+		return
+	}
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "operation_invalid", err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, op)
+}
+
+func (s *Server) handleOperations(w http.ResponseWriter, _ *http.Request) {
+	operations, err := s.store.Operations(50)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "operations_read_failed", err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"schema_version": SchemaVersion, "operations": operations})
+}
+
+func (s *Server) handleRecovery(w http.ResponseWriter, r *http.Request) {
+	if r.Method == http.MethodGet {
+		state, err := s.store.Recovery()
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, "recovery_read_failed", err.Error())
+			return
+		}
+		writeJSON(w, http.StatusOK, state)
+		return
+	}
+	var update RecoveryUpdate
+	if err := decodeJSON(r, &update, 64<<10); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_request", err.Error())
+		return
+	}
+	current, _ := s.store.Recovery()
+	current.RecoveryNotes = update.RecoveryNotes
+	if err := s.store.SaveRecovery(current); err != nil {
+		writeError(w, http.StatusInternalServerError, "recovery_write_failed", err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, current)
+}
+
+func (s *Server) handleRecoveryCard(w http.ResponseWriter, r *http.Request) {
+	state, err := s.store.Recovery()
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "recovery_read_failed", err.Error())
+		return
+	}
+	if state.NetworkSnapshot == nil || state.Stage == RecoveryIdle {
+		writeError(w, http.StatusNotFound, "recovery_card_missing", "no recovery card is available")
+		return
+	}
+	card, err := s.store.RecoveryCard()
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			writeError(w, http.StatusNotFound, "recovery_card_missing", "no recovery card is available")
+			return
+		}
+		writeError(w, http.StatusInternalServerError, "recovery_card_read_failed", err.Error())
+		return
+	}
+	disposition := "inline"
+	if r.URL.Query().Get("download") == "1" {
+		disposition = "attachment"
+	}
+	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+	w.Header().Set("Content-Disposition", disposition+`; filename="OpenSurge-WiFi-DHCP-Recovery-Card.txt"`)
+	w.Header().Set("Cache-Control", "no-store")
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write(card)
+}
+
+func (s *Server) handleRecoveryDiscard(w http.ResponseWriter, _ *http.Request) {
+	state, err := s.store.Recovery()
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "recovery_read_failed", err.Error())
+		return
+	}
+	if state.Stage != RecoveryPrepared {
+		writeError(w, http.StatusConflict, "recovery_precondition", "only prepared recovery data can be discarded before network changes begin")
+		return
+	}
+	if err := s.store.DiscardPreparedRecovery(state.Topology); err != nil {
+		writeError(w, http.StatusInternalServerError, "recovery_discard_failed", err.Error())
+		return
+	}
+	idle, _ := s.store.Recovery()
+	writeJSON(w, http.StatusOK, NetworkActionResponse{SchemaVersion: SchemaVersion, Recovery: idle})
+}
+
+func (s *Server) handleAbandonTakeover(w http.ResponseWriter, r *http.Request) {
+	state, err := s.store.Recovery()
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "recovery_read_failed", err.Error())
+		return
+	}
+	if state.Stage != RecoveryMacStatic && state.Stage != RecoveryRouterDHCPDisabledConfirmed {
+		writeError(w, http.StatusConflict, "recovery_precondition", "takeover can be abandoned only after the Mac uses fixed IPv4 and before the gateway becomes active")
+		return
+	}
+	if state.NetworkSnapshot == nil {
+		writeError(w, http.StatusConflict, "recovery_snapshot_missing", "saved network recovery data is missing")
+		return
+	}
+	cfg, err := config.LoadRuntime(s.configPath)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "config_invalid", err.Error())
+		return
+	}
+	if cfg.Gateway.Mode != config.GatewayModeSameWiFiDHCP {
+		writeError(w, http.StatusConflict, "same_wifi_config_required", "takeover abandonment requires the same-LAN DHCP takeover topology")
+		return
+	}
+	if _, exists, stateErr := runtime.LoadState(runtime.NewPaths(cfg).StateFile); stateErr != nil {
+		writeError(w, http.StatusInternalServerError, "runtime_state_invalid", stateErr.Error())
+		return
+	} else if exists {
+		writeError(w, http.StatusConflict, "gateway_still_active", "stop the gateway before abandoning DHCP takeover")
+		return
+	}
+
+	servers, err := s.networkRunner.ProbeDHCP(r.Context(), s.configPath, state.NetworkSnapshot.Interface, 3*time.Second)
+	if err != nil {
+		writeError(w, http.StatusBadGateway, "dhcp_probe_failed", err.Error())
+		return
+	}
+	if len(servers) > 0 {
+		if err := s.networkRunner.SetDHCP(r.Context(), s.configPath, state.NetworkSnapshot.NetworkService); err != nil {
+			writeError(w, http.StatusBadGateway, "restore_dhcp_failed", err.Error())
+			return
+		}
+		appendRecoveryNote(&state, "DHCP takeover abandoned; a DHCP server answered and the Mac was restored to automatic DHCP")
+		state.Stage, state.Required = RecoveryComplete, false
+	} else {
+		appendRecoveryNote(&state, "DHCP takeover abandoned while no DHCP server answered; the Mac remains on fixed IPv4 and router DHCP availability was not verified")
+		state.Stage, state.Required = RecoveryCompleteStatic, false
+	}
+	if err := s.store.SaveRecovery(state); err != nil {
+		writeError(w, http.StatusInternalServerError, "recovery_write_failed", err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, NetworkActionResponse{SchemaVersion: SchemaVersion, Recovery: state, DHCPServers: servers})
+}
+
+func (s *Server) handleClientValidated(w http.ResponseWriter, r *http.Request) {
+	state, _ := s.store.Recovery()
+	if state.Stage != RecoveryGatewayActive {
+		writeError(w, http.StatusConflict, "recovery_precondition", "gateway must be active before client acceptance")
+		return
+	}
+	var request ClientAcceptanceRequest
+	if err := decodeJSON(r, &request, 64<<10); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_request", err.Error())
+		return
+	}
+	if !request.GatewayDNSConfirmed || !request.NoExplicitProxyConfirmed {
+		writeError(w, http.StatusUnprocessableEntity, "client_confirmation_required", "confirm client gateway/DNS and no explicit proxy")
+		return
+	}
+	if state.NetworkSnapshot != nil && state.NetworkSnapshot.IPv6Default && !request.IPv6BypassWarningConfirmed {
+		writeError(w, http.StatusUnprocessableEntity, "ipv6_warning_unacknowledged", "acknowledge that IPv6 may bypass cooperative IPv4 policy")
+		return
+	}
+	cfg, err := config.LoadRuntime(s.configPath)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "config_invalid", err.Error())
+		return
+	}
+	if err := validateClientAcceptance(cfg, request.ClientIPv4); err != nil {
+		writeError(w, http.StatusUnprocessableEntity, "client_acceptance_failed", err.Error())
+		return
+	}
+	state.Stage = RecoveryClientValidated
+	state.ClientValidationSkipped = false
+	state.RecoveryNotes = fmt.Sprintf("client %s: DHCP ACK, DNS and TUN source observed; gateway/DNS and no explicit proxy confirmed", request.ClientIPv4)
+	state.Required = true
+	if err := s.store.SaveRecovery(state); err != nil {
+		writeError(w, http.StatusInternalServerError, "recovery_write_failed", err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, NetworkActionResponse{SchemaVersion: SchemaVersion, Recovery: state})
+}
+
+func (s *Server) handleClientValidationSkip(w http.ResponseWriter, r *http.Request) {
+	request := ClientValidationSkipRequest{}
+	if err := decodeJSON(r, &request, 64<<10); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_request", err.Error())
+		return
+	}
+	if !request.SkipConfirmed {
+		writeError(w, http.StatusUnprocessableEntity, "skip_confirmation_required", "confirm that client DHCP, DNS and TUN evidence will not be validated")
+		return
+	}
+	state, _ := s.store.Recovery()
+	if state.Stage != RecoveryGatewayActive {
+		writeError(w, http.StatusConflict, "recovery_precondition", "gateway must be active before skipping client acceptance")
+		return
+	}
+	state.Stage = RecoveryClientValidationSkipped
+	state.ClientValidationSkipped = true
+	appendRecoveryNote(&state, "client DHCP, DNS and TUN acceptance explicitly skipped by operator; no client-path validation evidence was collected")
+	state.Required = true
+	if err := s.store.SaveRecovery(state); err != nil {
+		writeError(w, http.StatusInternalServerError, "recovery_write_failed", err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, NetworkActionResponse{SchemaVersion: SchemaVersion, Recovery: state})
+}
+
+func validateClientAcceptance(cfg config.Config, clientIPv4 string) error {
+	if net.ParseIP(clientIPv4).To4() == nil {
+		return fmt.Errorf("client_ipv4 must be valid IPv4")
+	}
+	paths := runtime.NewPaths(cfg)
+	leases, err := device.LoadLeases(paths.LeaseFile)
+	if err != nil {
+		return fmt.Errorf("load leases: %w", err)
+	}
+	matched := false
+	for _, lease := range leases {
+		if lease.IP == clientIPv4 && lease.Online {
+			matched = true
+			break
+		}
+	}
+	if !matched {
+		return fmt.Errorf("no active DHCP lease for %s", clientIPv4)
+	}
+	dnsLog, _ := os.ReadFile(paths.DNSMasqLog)
+	if !bytes.Contains(dnsLog, []byte("DHCPACK")) || !bytes.Contains(dnsLog, []byte(clientIPv4)) {
+		return fmt.Errorf("DHCPACK evidence for %s was not found", clientIPv4)
+	}
+	if !bytes.Contains(dnsLog, []byte("from "+clientIPv4)) {
+		return fmt.Errorf("DNS query evidence from %s was not found", clientIPv4)
+	}
+	mihomoLog, _ := os.ReadFile(paths.MihomoLog)
+	if !bytes.Contains(mihomoLog, []byte(clientIPv4)) {
+		return fmt.Errorf("mihomo TUN source evidence for %s was not found", clientIPv4)
+	}
+	return nil
+}
+
+func (s *Server) handleNetworkDiscovery(w http.ResponseWriter, r *http.Request) {
+	cfg, err := config.LoadRuntime(s.configPath)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "config_invalid", err.Error())
+		return
+	}
+	snapshot, err := s.discoverNetwork(r.Context(), r.URL.Query().Get("service"), cfg.Gateway.Interface)
+	if err != nil {
+		writeError(w, http.StatusUnprocessableEntity, "network_discovery_failed", err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, snapshot)
+}
+
+func (s *Server) handleNetworkInterfaces(w http.ResponseWriter, r *http.Request) {
+	interfaces, err := s.listInterfaces(r.Context())
+	if err != nil {
+		writeError(w, http.StatusUnprocessableEntity, "network_interfaces_failed", err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, NetworkInterfacesResponse{SchemaVersion: SchemaVersion, Interfaces: interfaces})
+}
+
+func (s *Server) handleRecoveryPrepare(w http.ResponseWriter, r *http.Request) {
+	cfg, err := config.Load(s.configPath)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "config_invalid", err.Error())
+		return
+	}
+	if cfg.Gateway.Mode != config.GatewayModeSameWiFiDHCP {
+		writeError(w, http.StatusConflict, "same_wifi_config_required", "save the same-LAN DHCP takeover topology before preparing recovery")
+		return
+	}
+	var request struct {
+		NetworkService string `json:"network_service"`
+	}
+	if r.ContentLength > 0 {
+		if err := decodeJSON(r, &request, 64<<10); err != nil {
+			writeError(w, http.StatusBadRequest, "invalid_request", err.Error())
+			return
+		}
+	}
+	snapshot, err := s.discoverNetwork(r.Context(), request.NetworkService, cfg.Gateway.Interface)
+	if err != nil {
+		writeError(w, http.StatusUnprocessableEntity, "network_discovery_failed", err.Error())
+		return
+	}
+	if err := macosnetwork.ValidateManual(manualConfigForSnapshot(cfg, snapshot)); err != nil {
+		writeError(w, http.StatusUnprocessableEntity, "static_config_invalid", fmt.Sprintf("configured Mac LAN IPv4 %s is incompatible with router %s and subnet mask %s: %v", cfg.Gateway.LANIP, snapshot.Router, snapshot.SubnetMask, err))
+		return
+	}
+	state := RecoveryState{SchemaVersion: SchemaVersion, Stage: RecoveryPrepared, Topology: cfg.Gateway.Mode, NetworkService: snapshot.NetworkService, OriginalIPv4: snapshot.IPv4, OriginalRouter: snapshot.Router, Required: true, NetworkSnapshot: &snapshot}
+	if err := s.store.SaveRecovery(state); err != nil {
+		writeError(w, http.StatusInternalServerError, "recovery_write_failed", err.Error())
+		return
+	}
+	if err := s.store.SaveRecoveryCard(state); err != nil {
+		_ = s.store.SaveRecovery(RecoveryState{SchemaVersion: SchemaVersion, Stage: RecoveryIdle, Topology: cfg.Gateway.Mode})
+		writeError(w, http.StatusInternalServerError, "recovery_card_failed", err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, NetworkActionResponse{SchemaVersion: SchemaVersion, Recovery: state})
+}
+
+func (s *Server) handleApplyStatic(w http.ResponseWriter, r *http.Request) {
+	cfg, err := config.Load(s.configPath)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "config_invalid", err.Error())
+		return
+	}
+	state, _ := s.store.Recovery()
+	if state.Stage != RecoveryPrepared || state.NetworkSnapshot == nil {
+		writeError(w, http.StatusConflict, "recovery_precondition", "prepare a recovery snapshot before setting static IPv4")
+		return
+	}
+	snapshot := state.NetworkSnapshot
+	manual := manualConfigForSnapshot(cfg, *snapshot)
+	if err := s.networkRunner.SetManual(r.Context(), s.configPath, manual); err != nil {
+		writeError(w, http.StatusBadGateway, "set_static_failed", err.Error())
+		return
+	}
+	current, err := s.discoverNetwork(r.Context(), manual.NetworkService, manual.Interface)
+	if err == nil {
+		err = macosnetwork.VerifyManual(current, manual)
+	}
+	if err != nil {
+		message := fmt.Sprintf("Mac 仍未使用预期的固定 IPv4 %s。请打开“系统设置 → 网络 → %s → 详细信息 → TCP/IP”，确认“配置 IPv4”为“手动”且 IPv4 地址正确，然后重试。检查结果：%v", manual.IPv4, manual.NetworkService, err)
+		writeError(w, http.StatusBadGateway, "static_ipv4_not_applied", message)
+		return
+	}
+	if err := s.pingRouter(r.Context(), snapshot.Router); err != nil {
+		writeError(w, http.StatusBadGateway, "upstream_unreachable", err.Error())
+		return
+	}
+	state.Stage, state.Required = RecoveryMacStatic, true
+	if err := s.store.SaveRecovery(state); err != nil {
+		writeError(w, http.StatusInternalServerError, "recovery_write_failed", err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, NetworkActionResponse{SchemaVersion: SchemaVersion, Recovery: state})
+}
+
+func manualConfigForSnapshot(cfg config.Config, snapshot macosnetwork.Snapshot) macosnetwork.ManualConfig {
+	return macosnetwork.ManualConfig{NetworkService: snapshot.NetworkService, Interface: snapshot.Interface, IPv4: cfg.Gateway.LANIP, SubnetMask: snapshot.SubnetMask, Router: snapshot.Router, DNS: snapshot.DNS}
+}
+
+func (s *Server) handleDHCPProbe(w http.ResponseWriter, r *http.Request) {
+	cfg, err := config.LoadRuntime(s.configPath)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "config_invalid", err.Error())
+		return
+	}
+	state, _ := s.store.Recovery()
+	if state.Stage != RecoveryMacStatic {
+		writeError(w, http.StatusConflict, "recovery_precondition", "Mac static IPv4 must be applied before probing for router DHCP")
+		return
+	}
+	servers, err := s.networkRunner.ProbeDHCP(r.Context(), s.configPath, cfg.Gateway.Interface, 3*time.Second)
+	if err != nil {
+		writeError(w, http.StatusBadGateway, "dhcp_probe_failed", err.Error())
+		return
+	}
+	if len(servers) > 0 {
+		writeError(w, http.StatusConflict, "competing_dhcp", "DHCP server is still answering: "+strings.Join(servers, ", "))
+		return
+	}
+	state.Stage, state.Required = RecoveryRouterDHCPDisabledConfirmed, true
+	if err := s.store.SaveRecovery(state); err != nil {
+		writeError(w, http.StatusInternalServerError, "recovery_write_failed", err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, NetworkActionResponse{SchemaVersion: SchemaVersion, Recovery: state, DHCPServers: []string{}})
+}
+
+func (s *Server) handleRouterRestored(w http.ResponseWriter, r *http.Request) {
+	state, _ := s.store.Recovery()
+	if state.Stage != RecoveryGatewayStopped || state.NetworkSnapshot == nil {
+		writeError(w, http.StatusConflict, "recovery_precondition", "stop OpenSurge before verifying restored router DHCP")
+		return
+	}
+	servers, err := s.networkRunner.ProbeDHCP(r.Context(), s.configPath, state.NetworkSnapshot.Interface, 3*time.Second)
+	if err != nil {
+		writeError(w, http.StatusBadGateway, "dhcp_probe_failed", err.Error())
+		return
+	}
+	if len(servers) == 0 {
+		writeError(w, http.StatusConflict, "router_dhcp_missing", "no DHCP server answered after the router was marked restored")
+		return
+	}
+	state.Stage, state.Required = RecoveryRouterDHCPRestored, true
+	if err := s.store.SaveRecovery(state); err != nil {
+		writeError(w, http.StatusInternalServerError, "recovery_write_failed", err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, NetworkActionResponse{SchemaVersion: SchemaVersion, Recovery: state, DHCPServers: servers})
+}
+
+func (s *Server) handleManualRecoveryFinish(w http.ResponseWriter, r *http.Request) {
+	request := ManualRecoveryFinishRequest{}
+	if err := decodeJSON(r, &request, 64<<10); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_request", err.Error())
+		return
+	}
+	if !request.RouterDHCPRestoredConfirmed {
+		writeError(w, http.StatusUnprocessableEntity, "manual_confirmation_required", "confirm that router DHCP has been restored before using the manual recovery fallback")
+		return
+	}
+	state, _ := s.store.Recovery()
+	if state.Stage != RecoveryGatewayStopped || state.NetworkSnapshot == nil {
+		writeError(w, http.StatusConflict, "recovery_precondition", "stop OpenSurge before manually finishing network recovery")
+		return
+	}
+	if err := s.networkRunner.SetDHCP(r.Context(), s.configPath, state.NetworkSnapshot.NetworkService); err != nil {
+		writeError(w, http.StatusBadGateway, "restore_dhcp_failed", err.Error())
+		return
+	}
+	appendRecoveryNote(&state, "router DHCP manually confirmed; OFFER evidence skipped; Mac restored to automatic DHCP")
+	state.Stage, state.Required = RecoveryComplete, false
+	if err := s.store.SaveRecovery(state); err != nil {
+		writeError(w, http.StatusInternalServerError, "recovery_write_failed", err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, NetworkActionResponse{SchemaVersion: SchemaVersion, Recovery: state})
+}
+
+func (s *Server) handleKeepStaticFinish(w http.ResponseWriter, r *http.Request) {
+	request := KeepStaticFinishRequest{}
+	if err := decodeJSON(r, &request, 64<<10); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_request", err.Error())
+		return
+	}
+	if !request.KeepStaticConfirmed {
+		writeError(w, http.StatusUnprocessableEntity, "keep_static_confirmation_required", "confirm that the Mac will keep its static IPv4 configuration")
+		return
+	}
+	state, _ := s.store.Recovery()
+	if (state.Stage != RecoveryGatewayStopped && state.Stage != RecoveryRouterDHCPRestored) || state.NetworkSnapshot == nil {
+		writeError(w, http.StatusConflict, "recovery_precondition", "stop OpenSurge before finishing the flow with a static Mac IPv4")
+		return
+	}
+	appendRecoveryNote(&state, "post-stop router DHCP verification and Mac automatic DHCP restore explicitly skipped by operator; Mac kept static IPv4")
+	state.Stage, state.Required = RecoveryCompleteStatic, false
+	if err := s.store.SaveRecovery(state); err != nil {
+		writeError(w, http.StatusInternalServerError, "recovery_write_failed", err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, NetworkActionResponse{SchemaVersion: SchemaVersion, Recovery: state})
+}
+
+func appendRecoveryNote(state *RecoveryState, note string) {
+	if state.RecoveryNotes != "" {
+		state.RecoveryNotes += "; "
+	}
+	state.RecoveryNotes += note
+}
+
+func (s *Server) handleRestoreDHCP(w http.ResponseWriter, r *http.Request) {
+	state, _ := s.store.Recovery()
+	if state.Stage != RecoveryRouterDHCPRestored || state.NetworkSnapshot == nil {
+		writeError(w, http.StatusConflict, "recovery_precondition", "verify restored router DHCP before restoring the Mac")
+		return
+	}
+	if err := s.networkRunner.SetDHCP(r.Context(), s.configPath, state.NetworkSnapshot.NetworkService); err != nil {
+		writeError(w, http.StatusBadGateway, "restore_dhcp_failed", err.Error())
+		return
+	}
+	state.Stage, state.Required = RecoveryComplete, false
+	if err := s.store.SaveRecovery(state); err != nil {
+		writeError(w, http.StatusInternalServerError, "recovery_write_failed", err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, NetworkActionResponse{SchemaVersion: SchemaVersion, Recovery: state})
+}
+
+func allowedRecoveryTransition(from, to string) bool {
+	if to == RecoveryPrepared && (from == RecoveryIdle || from == RecoveryComplete || from == RecoveryCompleteStatic) {
+		return true
+	}
+	if from == RecoveryGatewayActive && (to == RecoveryClientValidated || to == RecoveryClientValidationSkipped) {
+		return true
+	}
+	if (from == RecoveryClientValidated || from == RecoveryClientValidationSkipped) && to == RecoveryGatewayStopped {
+		return true
+	}
+	if (from == RecoveryGatewayStopped || from == RecoveryRouterDHCPRestored) && to == RecoveryCompleteStatic {
+		return true
+	}
+	allowed := map[string]string{
+		RecoveryPrepared:                    RecoveryMacStatic,
+		RecoveryMacStatic:                   RecoveryRouterDHCPDisabledConfirmed,
+		RecoveryRouterDHCPDisabledConfirmed: RecoveryGatewayActive,
+		RecoveryGatewayStopped:              RecoveryRouterDHCPRestored,
+		RecoveryRouterDHCPRestored:          RecoveryComplete,
+	}
+	return allowed[from] == to
+}
+
+func uniqueStrings(values []string) []string {
+	seen := map[string]bool{}
+	result := []string{}
+	for _, value := range values {
+		value = strings.TrimSpace(value)
+		if value != "" && !seen[value] {
+			seen[value] = true
+			result = append(result, value)
+		}
+	}
+	return result
+}
+
+func (s *Server) handleSources(w http.ResponseWriter, r *http.Request) {
+	if r.Method == http.MethodGet {
+		sources, err := s.store.Sources()
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, "sources_failed", err.Error())
+			return
+		}
+		sources = s.decorateSourceStates(sources)
+		revision := fileDigest(s.configPath)
+		w.Header().Set("ETag", `"`+revision+`"`)
+		writeJSON(w, http.StatusOK, map[string]any{"schema_version": SchemaVersion, "revision": revision, "sources": publicSources(sources)})
+		return
+	}
+	var source Source
+	var err error
+	if strings.HasPrefix(r.Header.Get("Content-Type"), "multipart/form-data") {
+		if err = r.ParseMultipartForm(maxSourceSize); err == nil {
+			file, header, fileErr := r.FormFile("file")
+			if fileErr != nil {
+				err = fileErr
+			} else {
+				defer file.Close()
+				name := r.FormValue("name")
+				if name == "" {
+					name = header.Filename
+				}
+				source, err = s.importReader(name, r.FormValue("kind"), "file:"+header.Filename, io.LimitReader(file, maxSourceSize+1))
+			}
+		}
+	} else {
+		var req SourceImportRequest
+		if err = decodeJSON(r, &req, 64<<10); err == nil {
+			source, err = s.importURL(r.Context(), req)
+		}
+	}
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "source_import_failed", err.Error())
+		return
+	}
+	source.SnapshotPath = ""
+	source.FetchURL = ""
+	writeJSON(w, http.StatusCreated, source)
+}
+
+func (s *Server) handleSourceRefresh(w http.ResponseWriter, r *http.Request) {
+	source, err := s.sourceByID(r.PathValue("id"))
+	if err != nil {
+		writeError(w, http.StatusNotFound, "source_not_found", err.Error())
+		return
+	}
+	fetchURL, credentialErr := s.credentials.Get(r.Context(), source.ID)
+	if credentialErr != nil || !strings.HasPrefix(fetchURL, "https://") {
+		writeError(w, http.StatusConflict, "source_not_refreshable", "only HTTPS sources can be refreshed")
+		return
+	}
+	refreshed, err := s.importURL(r.Context(), SourceImportRequest{Name: source.Name, Kind: source.Kind, URL: fetchURL})
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "source_refresh_failed", err.Error())
+		return
+	}
+	refreshed.SnapshotPath = ""
+	refreshed.FetchURL = ""
+	writeJSON(w, http.StatusOK, refreshed)
+}
+
+func (s *Server) handleSourceApply(w http.ResponseWriter, r *http.Request) {
+	source, err := s.sourceByID(r.PathValue("id"))
+	if err != nil || !source.Valid || source.Kind != "mihomo_profile" {
+		writeError(w, http.StatusConflict, "source_not_applicable", "source must be a structurally valid mihomo profile")
+		return
+	}
+	cfg, err := config.Load(s.configPath)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "config_invalid", err.Error())
+		return
+	}
+	paths := runtime.NewPaths(cfg)
+	_, gatewayActive, stateErr := runtime.LoadState(paths.StateFile)
+	if stateErr != nil {
+		writeError(w, http.StatusInternalServerError, "runtime_state_invalid", stateErr.Error())
+		return
+	}
+	recovery, _ := s.store.Recovery()
+	if gatewayActive && cfg.Gateway.Mode == config.GatewayModeSameWiFiDHCP && recovery.Stage != RecoveryGatewayActive && recovery.Stage != RecoveryClientValidated && recovery.Stage != RecoveryClientValidationSkipped {
+		writeError(w, http.StatusConflict, "recovery_precondition", "same-LAN DHCP takeover can apply a profile only while the gateway is active")
+		return
+	}
+	match := strings.Trim(r.Header.Get("If-Match"), `"`)
+	if match == "" || match != fileDigest(s.configPath) {
+		writeError(w, http.StatusConflict, "revision_conflict", "If-Match must contain the current config revision")
+		return
+	}
+	payload, err := os.ReadFile(source.SnapshotPath)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "source_snapshot_unavailable", err.Error())
+		return
+	}
+	// The privileged configuration runner performs the authoritative mihomo
+	// engine validation after writing the candidate beside the persistent
+	// geodata cache. Validating here as the UI user would download the same
+	// assets into every source snapshot directory, then validate a second time
+	// in the helper before applying.
+	var operation *Operation
+	if gatewayActive {
+		now := time.Now().UTC()
+		op := Operation{SchemaVersion: SchemaVersion, ID: randomToken(12), Kind: "reload", State: "running", CreatedAt: now, UpdatedAt: now}
+		if err := s.store.SaveOperation(op); err != nil {
+			writeError(w, http.StatusInternalServerError, "operation_failed", err.Error())
+			return
+		}
+		operation = &op
+	}
+	result, err := s.configRunner.ApplyProfile(r.Context(), s.configPath, match, payload)
+	if err == nil && gatewayActive && !result.Reloaded {
+		err = fmt.Errorf("running gateway did not reload the selected profile")
+	}
+	if operation != nil {
+		operation.UpdatedAt = time.Now().UTC()
+		if err != nil {
+			operation.State = "failed"
+			operation.Error = err.Error()
+		} else {
+			operation.State = "succeeded"
+		}
+		_ = s.store.SaveOperation(*operation)
+	}
+	if err != nil {
+		if gatewayActive {
+			s.recordReloadRecoveryFailure(cfg.Gateway.Mode, recovery, err)
+		}
+		status := http.StatusInternalServerError
+		code := "config_apply_failed"
+		if strings.Contains(err.Error(), "revision conflict") {
+			status, code = http.StatusConflict, "revision_conflict"
+		} else if strings.Contains(err.Error(), "mihomo config validation failed") {
+			status, code = http.StatusUnprocessableEntity, "mihomo_validation_failed"
+		} else if strings.Contains(err.Error(), "apply profile reload failed") {
+			status, code = http.StatusConflict, "profile_reload_failed"
+		} else if strings.Contains(err.Error(), "did not reload the selected profile") {
+			status, code = http.StatusInternalServerError, "profile_reload_incomplete"
+		}
+		writeError(w, status, code, err.Error())
+		return
+	}
+	sources, _ := s.store.Sources()
+	sources = s.decorateSourceStates(sources)
+	_ = s.store.SaveSources(sources)
+	for _, candidate := range sources {
+		if candidate.ID == source.ID {
+			source = candidate
+			break
+		}
+	}
+	source.SnapshotPath = ""
+	source.FetchURL = ""
+	w.Header().Set("ETag", `"`+result.Revision+`"`)
+	writeJSON(w, http.StatusOK, source)
+}
+
+func (s *Server) handleDevicePolicy(w http.ResponseWriter, r *http.Request) {
+	cfg, err := config.LoadRuntime(s.configPath)
+	if err != nil || cfg.DevicePolicy.File == "" {
+		writeError(w, http.StatusConflict, "device_policy_unconfigured", "device_policy.file is not configured")
+		return
+	}
+	if r.Method == http.MethodGet {
+		bundle, err := device.LoadPolicyBundle(cfg.DevicePolicy.File)
+		if err != nil {
+			writeError(w, http.StatusBadRequest, "device_policy_invalid", err.Error())
+			return
+		}
+		w.Header().Set("ETag", `"`+bundle.Digest+`"`)
+		writeJSON(w, http.StatusOK, DevicePolicyResponse{SchemaVersion: SchemaVersion, Revision: bundle.Digest, Policy: bundle.Policy})
+		return
+	}
+	current, err := device.LoadPolicyBundle(cfg.DevicePolicy.File)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "device_policy_invalid", err.Error())
+		return
+	}
+	match := strings.Trim(r.Header.Get("If-Match"), `"`)
+	if match == "" || match != current.Digest {
+		writeError(w, http.StatusConflict, "revision_conflict", "If-Match must contain the current device policy revision")
+		return
+	}
+	var policy device.PolicySet
+	if err := decodeJSON(r, &policy, maxSourceSize); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_request", err.Error())
+		return
+	}
+	if err := device.ValidatePolicySetForLANWithProtectedForIPOnlyMode(policy, cfg.Gateway.LANIP, cfg.DevicePolicy.ProtectedIPv4, cfg.Gateway.Mode == config.GatewayModeSameLAN); err != nil {
+		writeError(w, http.StatusUnprocessableEntity, "device_policy_validation_failed", err.Error())
+		return
+	}
+	if _, err := device.CompilePolicyBundleForIPOnlyMode(policy, cfg.Gateway.Mode == config.GatewayModeSameLAN); err != nil {
+		writeError(w, http.StatusUnprocessableEntity, "device_policy_compile_failed", err.Error())
+		return
+	}
+	data, _ := json.Marshal(policy)
+	newRevision, err := s.configRunner.ApplyDevicePolicy(r.Context(), s.configPath, match, data)
+	if err != nil {
+		status := http.StatusInternalServerError
+		code := "device_policy_write_failed"
+		if strings.Contains(err.Error(), "revision conflict") {
+			status, code = http.StatusConflict, "revision_conflict"
+		}
+		writeError(w, status, code, err.Error())
+		return
+	}
+	w.Header().Set("ETag", `"`+newRevision+`"`)
+	writeJSON(w, http.StatusOK, DevicePolicyResponse{SchemaVersion: SchemaVersion, Revision: newRevision, Policy: policy})
+}
+
+func (s *Server) handleDevices(w http.ResponseWriter, r *http.Request) {
+	cfg, err := config.LoadRuntime(s.configPath)
+	if err != nil || cfg.DevicePolicy.File == "" {
+		writeJSON(w, http.StatusOK, DevicesResponse{SchemaVersion: SchemaVersion, Devices: []device.CompiledDevice{}, Leases: []device.Client{}, ObservedDevices: []ObservedDevice{}})
+		return
+	}
+	desired, err := device.LoadPolicyBundleForIPOnlyMode(cfg.DevicePolicy.File, cfg.Gateway.Mode == config.GatewayModeSameLAN)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "device_policy_invalid", err.Error())
+		return
+	}
+	paths := runtime.NewPaths(cfg)
+	leases, _ := device.LoadLeases(paths.LeaseFile)
+	if leases == nil {
+		leases = []device.Client{}
+	}
+	response := DevicesResponse{
+		SchemaVersion: SchemaVersion,
+		DesiredDigest: desired.Digest,
+		Drift:         len(desired.Policy.Devices) > 0,
+		Devices:       desired.Compiled.Devices,
+		DesiredDevices: append([]device.CompiledDevice(nil),
+			desired.Compiled.Devices...),
+		AppliedDevices:  []device.CompiledDevice{},
+		ChangedDevices:  []string{},
+		Leases:          leases,
+		ObservedDevices: []ObservedDevice{},
+	}
+	if response.Devices == nil {
+		response.Devices = []device.CompiledDevice{}
+	}
+	if state, exists, _ := runtime.LoadState(paths.StateFile); exists && state.DevicePolicyDigest != "" {
+		response.Applied = true
+		response.AppliedDigest = state.DevicePolicyDigest
+		response.Drift = state.DevicePolicyDigest != desired.Digest
+		if applied, err := device.LoadPolicyBundleSnapshot(paths.DevicePolicyApplied); err == nil {
+			response.Devices = applied.Compiled.Devices
+			response.AppliedDevices = append([]device.CompiledDevice(nil), applied.Compiled.Devices...)
+			response.ChangedDevices = changedDeviceIDs(desired.Policy, applied.Policy)
+			if response.Devices == nil {
+				response.Devices = []device.CompiledDevice{}
+			}
+		}
+	}
+	if cfg.Gateway.Mode == config.GatewayModeSameLAN {
+		connections, connectionErr := s.fetchConnections(r.Context(), cfg)
+		neighbors, neighborErr := s.discoverNeighbors(r.Context(), cfg.Gateway.Interface)
+		response.ObservedDevices = observedLANDevices(connections, neighbors, cfg.Gateway.LANIP, desired.Policy.Devices...)
+		observationErrors := []string{}
+		if connectionErr != nil {
+			observationErrors = append(observationErrors, "mihomo connections: "+connectionErr.Error())
+		}
+		if neighborErr != nil {
+			observationErrors = append(observationErrors, "macOS neighbor table: "+neighborErr.Error())
+		}
+		response.ObservationError = strings.Join(observationErrors, "; ")
+	}
+	writeJSON(w, http.StatusOK, response)
+}
+
+func changedDeviceIDs(desired, applied device.PolicySet) []string {
+	appliedIDs := make(map[string]struct{}, len(applied.Devices))
+	for _, managed := range applied.Devices {
+		appliedIDs[managed.ID] = struct{}{}
+	}
+	changed := []string{}
+	for _, managed := range desired.Devices {
+		if _, exists := appliedIDs[managed.ID]; !exists {
+			continue
+		}
+		desiredProjection, desiredErr := compiledDeviceProjection(desired, managed.ID)
+		appliedProjection, appliedErr := compiledDeviceProjection(applied, managed.ID)
+		if desiredErr != nil || appliedErr != nil || desiredProjection != appliedProjection {
+			changed = append(changed, managed.ID)
+		}
+	}
+	return changed
+}
+
+func compiledDeviceProjection(policy device.PolicySet, id string) (string, error) {
+	managed := make([]device.ManagedDevice, 0, 1)
+	for _, candidate := range policy.Devices {
+		if candidate.ID == id {
+			managed = append(managed, candidate)
+			break
+		}
+	}
+	policy.Devices = managed
+	compiled, err := device.CompilePolicySet(policy)
+	if err != nil {
+		return "", err
+	}
+	payload, err := json.Marshal(compiled)
+	return string(payload), err
+}
+
+func (s *Server) handlePolicies(w http.ResponseWriter, r *http.Request) {
+	cfg, err := config.LoadRuntime(s.configPath)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "config_invalid", err.Error())
+		return
+	}
+	groups, err := mihomo.FetchProxyGroups(r.Context(), cfg)
+	if err != nil {
+		writeError(w, http.StatusBadGateway, "mihomo_unavailable", err.Error())
+		return
+	}
+	groups = mihomo.VisibleProxyGroups(groups)
+	writeJSON(w, http.StatusOK, map[string]any{"schema_version": SchemaVersion, "groups": groups})
+}
+
+func (s *Server) handlePolicySelection(w http.ResponseWriter, r *http.Request) {
+	var req SelectionRequest
+	if err := decodeJSON(r, &req, 64<<10); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_request", err.Error())
+		return
+	}
+	cfg, err := config.LoadRuntime(s.configPath)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "config_invalid", err.Error())
+		return
+	}
+	group := r.PathValue("group")
+	if mihomo.IsLocalRoutingGroup(group) {
+		writeError(w, http.StatusUnprocessableEntity, "reserved_policy_group", "use the local Mac routing endpoint to change this internal policy group")
+		return
+	}
+	groups, err := mihomo.FetchProxyGroups(r.Context(), cfg)
+	groups = mihomo.VisibleProxyGroups(groups)
+	if err != nil || !validSelection(groups, group, req.Policy) {
+		writeError(w, http.StatusUnprocessableEntity, "invalid_selection", "group or policy is not available")
+		return
+	}
+	if err := mihomo.SelectProxyGroup(r.Context(), cfg, group, req.Policy); err != nil {
+		writeError(w, http.StatusBadGateway, "selection_failed", err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"schema_version": SchemaVersion, "group": group, "selected": req.Policy})
+}
+
+func (s *Server) handleLocalRouting(w http.ResponseWriter, r *http.Request) {
+	cfg, err := config.LoadRuntime(s.configPath)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "config_invalid", err.Error())
+		return
+	}
+	var snapshot mihomo.LocalRoutingSnapshot
+	if r.Method == http.MethodGet {
+		snapshot, err = s.fetchLocalRouting(r.Context(), cfg)
+	} else {
+		var request LocalRoutingRequest
+		if decodeErr := decodeJSON(r, &request, 64<<10); decodeErr != nil {
+			writeError(w, http.StatusBadRequest, "invalid_request", decodeErr.Error())
+			return
+		}
+		snapshot, err = s.setLocalRouting(r.Context(), cfg, request.Mode, request.GlobalPolicy)
+	}
+	if err != nil {
+		status, code := http.StatusBadGateway, "mihomo_unavailable"
+		if r.Method == http.MethodPost {
+			status, code = http.StatusUnprocessableEntity, "local_routing_failed"
+		}
+		writeError(w, status, code, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, LocalRoutingResponse{SchemaVersion: SchemaVersion, LocalRoutingSnapshot: snapshot})
+}
+
+func (s *Server) handleDeviceSelection(w http.ResponseWriter, r *http.Request) {
+	var req SelectionRequest
+	if err := decodeJSON(r, &req, 64<<10); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_request", err.Error())
+		return
+	}
+	cfg, err := config.LoadRuntime(s.configPath)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "config_invalid", err.Error())
+		return
+	}
+	paths := runtime.NewPaths(cfg)
+	bundle, err := device.LoadPolicyBundleSnapshot(paths.DevicePolicyApplied)
+	if err != nil {
+		writeError(w, http.StatusConflict, "device_policy_not_applied", err.Error())
+		return
+	}
+	group, err := device.DeviceGroupFromCompiled(bundle.Compiled, r.PathValue("device"), r.PathValue("slot"))
+	if err != nil {
+		writeError(w, http.StatusUnprocessableEntity, "invalid_device_slot", err.Error())
+		return
+	}
+	groups, err := mihomo.FetchProxyGroups(r.Context(), cfg)
+	if err != nil || !validSelection(groups, group, req.Policy) {
+		writeError(w, http.StatusUnprocessableEntity, "invalid_selection", "device policy is not available")
+		return
+	}
+	if err := mihomo.SelectProxyGroup(r.Context(), cfg, group, req.Policy); err != nil {
+		writeError(w, http.StatusBadGateway, "selection_failed", err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"schema_version": SchemaVersion, "device": r.PathValue("device"), "slot": r.PathValue("slot"), "group": group, "selected": req.Policy})
+}
+
+func (s *Server) handleProviders(w http.ResponseWriter, r *http.Request) {
+	cfg, err := config.LoadRuntime(s.configPath)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "config_invalid", err.Error())
+		return
+	}
+	providers, err := mihomo.FetchProviders(r.Context(), cfg)
+	if err != nil {
+		writeError(w, http.StatusBadGateway, "mihomo_unavailable", err.Error())
+		return
+	}
+	providers = mihomo.VisibleProviders(providers)
+	writeJSON(w, http.StatusOK, map[string]any{"schema_version": SchemaVersion, "providers": providers})
+}
+
+func (s *Server) handleDiagnostics(w http.ResponseWriter, r *http.Request) {
+	cfg, err := config.LoadRuntime(s.configPath)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "config_invalid", err.Error())
+		return
+	}
+	paths := runtime.NewPaths(cfg)
+	connections, connectionErr := s.fetchConnections(r.Context(), cfg)
+	if connections.Connections == nil {
+		connections.Connections = []mihomo.Connection{}
+	}
+	logs := map[string][]string{
+		"mihomo":  tailLines(paths.MihomoLog, 80, cfg),
+		"dnsmasq": tailLines(paths.DNSMasqLog, 80, cfg),
+	}
+	operations, _ := s.store.Operations(20)
+	recovery, _ := s.store.Recovery()
+	writeJSON(w, http.StatusOK, DiagnosticsResponse{SchemaVersion: SchemaVersion, Revision: fileDigest(s.configPath), Connections: connections, ConnectionError: errorString(connectionErr), Logs: logs, Operations: operations, Recovery: recovery})
+}
+
+func tailLinesWithErr(path string, limit int, cfg config.Config) ([]string, error) {
+	file, err := os.Open(path)
+	if err != nil {
+		return []string{}, err
+	}
+	defer file.Close()
+	const maxTail = 128 << 10
+	info, err := file.Stat()
+	if err != nil {
+		return []string{}, err
+	}
+	if info.Size() > maxTail {
+		if _, err = file.Seek(-maxTail, io.SeekEnd); err != nil {
+			return []string{}, err
+		}
+	}
+	data, err := io.ReadAll(io.LimitReader(file, maxTail))
+	if err != nil {
+		return []string{}, err
+	}
+	if info.Size() > maxTail {
+		_, data, _ = bytes.Cut(data, []byte("\n"))
+	}
+	if len(data) == 0 {
+		return []string{}, nil
+	}
+	lines := strings.Split(strings.TrimRight(string(data), "\n"), "\n")
+	if len(lines) > limit {
+		lines = lines[len(lines)-limit:]
+	}
+	for index := range lines {
+		lines[index] = redactSecretLine(lines[index], cfg)
+	}
+	return lines, nil
+}
+
+func tailLines(path string, limit int, cfg config.Config) []string {
+	lines, _ := tailLinesWithErr(path, limit, cfg)
+	return lines
+}
+
+var (
+	redactURLUserinfoRe = regexp.MustCompile(`(?i)\b([a-z][a-z\d+.-]*://)[^\s/@]+@`)
+	redactHeaderRe      = regexp.MustCompile(`(?im)((?:^|[\s,;])(?:authorization|cookie|set-cookie|x-csrf-token)\s*:\s*)[^\r\n]+`)
+	redactStokRe        = regexp.MustCompile(`(?i)(stok=)[^/\s&"'` + "`" + `,;}]+`)
+	redactBearerRe      = regexp.MustCompile(`(?i)\b(?:bearer|basic)\s+[a-z\d+/_.=-]+`)
+	redactKVRe          = regexp.MustCompile(`(?i)(["']?(?:password|passcode|secret|token|csrf_token|access_token|api[_-]?key|opensurge_session|code|authorization|cookie|set-cookie|x-csrf-token)["']?\s*[:=]\s*)(?:"[^"]*"|'[^']*'|[^\s&,;}]+)`)
+)
+
+func redactSecretLine(line string, cfg config.Config) string {
+	for _, secret := range []string{cfg.Mihomo.Secret, cfg.UpstreamProxy.Password, cfg.UpstreamProxy.Username} {
+		if secret != "" {
+			line = strings.ReplaceAll(line, secret, "[REDACTED]")
+		}
+	}
+	line = redactURLUserinfoRe.ReplaceAllString(line, "${1}[REDACTED]@")
+	line = redactHeaderRe.ReplaceAllString(line, "${1}[REDACTED]")
+	line = redactKVRe.ReplaceAllString(line, "${1}[REDACTED]")
+	line = redactStokRe.ReplaceAllString(line, "${1}[REDACTED]")
+	line = redactBearerRe.ReplaceAllString(line, "[REDACTED]")
+	return line
+}
+
+func (s *Server) handleProviderRefresh(w http.ResponseWriter, r *http.Request) {
+	cfg, err := config.LoadRuntime(s.configPath)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "config_invalid", err.Error())
+		return
+	}
+	name := r.PathValue("name")
+	if mihomo.IsLocalRoutingGroup(name) {
+		writeError(w, http.StatusUnprocessableEntity, "reserved_provider", "OpenSurge local Mac routing groups are internal and cannot be refreshed")
+		return
+	}
+	provider, err := mihomo.UpdateProxyProvider(r.Context(), cfg, name)
+	if err != nil {
+		writeError(w, http.StatusBadGateway, "provider_refresh_failed", err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"schema_version": SchemaVersion, "provider": provider})
+}
+
+func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
+	flusher, ok := w.(http.Flusher)
+	if !ok {
+		writeError(w, http.StatusNotImplemented, "streaming_unavailable", "streaming is unavailable")
+		return
+	}
+	w.Header().Set("Content-Type", "text/event-stream")
+	w.Header().Set("Cache-Control", "no-cache")
+	stateTicker := time.NewTicker(2 * time.Second)
+	heartbeat := time.NewTicker(15 * time.Second)
+	defer stateTicker.Stop()
+	defer heartbeat.Stop()
+	last := ""
+	sendState := func() {
+		state, err := s.stateEvent(r.Context())
+		if err != nil {
+			return
+		}
+		signature, _ := json.Marshal(state)
+		if string(signature) == last {
+			return
+		}
+		last = string(signature)
+		state.At = time.Now().UTC()
+		data, _ := json.Marshal(state)
+		fmt.Fprintf(w, "event: state\ndata: %s\n\n", data)
+		flusher.Flush()
+	}
+	sendState()
+	for {
+		select {
+		case <-r.Context().Done():
+			return
+		case <-stateTicker.C:
+			sendState()
+		case now := <-heartbeat.C:
+			fmt.Fprintf(w, "event: heartbeat\ndata: {\"at\":%q}\n\n", now.UTC().Format(time.RFC3339))
+			flusher.Flush()
+		}
+	}
+}
+
+func (s *Server) stateEvent(ctx context.Context) (StateEvent, error) {
+	cfg, err := config.LoadRuntime(s.configPath)
+	if err != nil {
+		return StateEvent{}, err
+	}
+	status, _ := gateway.New(cfg).Status(ctx)
+	paths := runtime.NewPaths(cfg)
+	desired := ""
+	if cfg.DevicePolicy.File != "" {
+		if bundle, err := device.LoadPolicyBundle(cfg.DevicePolicy.File); err == nil {
+			desired = bundle.Digest
+		}
+	}
+	applied := ""
+	desiredProfile, _ := config.MihomoProfileDigest(cfg)
+	appliedProfile := ""
+	if state, exists, _ := runtime.LoadState(paths.StateFile); exists {
+		applied = state.DevicePolicyDigest
+		appliedProfile = state.ProfileDigest
+	}
+	recovery, _ := s.store.Recovery()
+	return StateEvent{SchemaVersion: SchemaVersion, Revision: fileDigest(s.configPath), Gateway: status.Gateway, DesiredDigest: desired, AppliedDigest: applied, DesiredProfileDigest: desiredProfile, AppliedProfileDigest: appliedProfile, Drift: desired != applied || desiredProfile != appliedProfile, Recovery: recovery}, nil
+}
+
+func (s *Server) sourceByID(id string) (Source, error) {
+	sources, err := s.store.Sources()
+	if err != nil {
+		return Source{}, err
+	}
+	for _, source := range sources {
+		if source.ID == id {
+			return source, nil
+		}
+	}
+	return Source{}, fmt.Errorf("source %q not found", id)
+}
+
+func publicSources(sources []Source) []Source {
+	result := append([]Source{}, sources...)
+	for i := range result {
+		result[i].Inventory = normalizeInventory(result[i].Inventory)
+		if result[i].Versions == nil {
+			result[i].Versions = []SourceVersion{}
+		}
+		if result[i].Diff.ProxiesAdded == nil {
+			result[i].Diff = diffInventory(result[i].Diff.PreviousDigest, Inventory{}, Inventory{})
+		}
+		result[i].SnapshotPath = ""
+		result[i].FetchURL = ""
+		for version := range result[i].Versions {
+			result[i].Versions[version].Inventory = normalizeInventory(result[i].Versions[version].Inventory)
+			result[i].Versions[version].SnapshotPath = ""
+		}
+	}
+	return result
+}
+
+func validSelection(groups []mihomo.ProxyGroup, group, policy string) bool {
+	for _, candidate := range groups {
+		if candidate.Name != group {
+			continue
+		}
+		for _, option := range candidate.Options {
+			if option == policy {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func doctorHealthyForControl(checks []doctor.Check) bool {
+	for _, check := range checks {
+		if !check.OK {
+			return false
+		}
+	}
+	return true
+}
+
+func doctorChecksForControl(checks []doctor.Check) []doctor.Check {
+	result := make([]doctor.Check, 0, len(checks))
+	for _, check := range checks {
+		if check.Name != "root privileges" {
+			result = append(result, check)
+		}
+	}
+	return result
+}
+
+func fileDigest(path string) string {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return ""
+	}
+	digest := sha256.Sum256(data)
+	return hex.EncodeToString(digest[:])
+}
+
+func decodeJSON(r *http.Request, value any, limit int64) error {
+	decoder := json.NewDecoder(io.LimitReader(r.Body, limit))
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(value); err != nil {
+		return err
+	}
+	if err := decoder.Decode(&struct{}{}); err != io.EOF {
+		return fmt.Errorf("expected one JSON document")
+	}
+	return nil
+}
+
+func writeJSON(w http.ResponseWriter, status int, value any) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(value)
+}
+
+func writeError(w http.ResponseWriter, status int, code, message string) {
+	writeJSON(w, status, ErrorResponse{SchemaVersion: SchemaVersion, Error: APIError{Code: code, Message: message}})
+}
+
+func randomToken(size int) string {
+	data := make([]byte, size)
+	if _, err := rand.Read(data); err != nil {
+		panic(err)
+	}
+	return hex.EncodeToString(data)
+}
+
+func secureEqual(a, b string) bool {
+	if len(a) != len(b) || len(a) == 0 {
+		return false
+	}
+	return subtle.ConstantTimeCompare([]byte(a), []byte(b)) == 1
+}
+
+func errorString(err error) string {
+	if err == nil {
+		return ""
+	}
+	return err.Error()
+}

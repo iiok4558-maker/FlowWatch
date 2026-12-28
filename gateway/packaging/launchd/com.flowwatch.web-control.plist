@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+  <key>Label</key><string>com.flowwatch.web-control</string>
+  <key>ProgramArguments</key><array>
+    <string>/Library/Application Support/FlowWatch/bin/opensurge-control</string>
+    <string>--v2</string>
+    <string>--addr</string><string>127.0.0.1:8080</string>
+    <string>--helper-socket</string><string>/var/run/flowwatch/helper.sock</string>
+    <string>--config</string><string>/Library/Application Support/FlowWatch/config.yaml</string>
+    <string>--store</string><string>__FLOWWATCH_USER_STORE__</string>
+    <string>--control-log</string><string>__FLOWWATCH_USER_LOG_DIR__/control.log</string>
+  </array>
+  <key>RunAtLoad</key><true/>
+  <key>KeepAlive</key><true/>
+  <key>ProcessType</key><string>Interactive</string>
+  <key>StandardOutPath</key><string>__FLOWWATCH_USER_LOG_DIR__/control.log</string>
+  <key>StandardErrorPath</key><string>__FLOWWATCH_USER_LOG_DIR__/control-error.log</string>
+</dict></plist>

@@ -1,0 +1,23 @@
+name: ci
+on: [pull_request, push, workflow_dispatch]
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: macos-15
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v7
+        with:
+          go-version: '1.25.14'
+          cache-dependency-path: gateway/go.sum
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '24'
+          package-manager-cache: false
+      - run: npm install --global pnpm@10.32.1
+      - run: ./scripts/assets.sh
+      - run: ./scripts/check.sh
